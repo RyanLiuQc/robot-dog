@@ -24,6 +24,20 @@ from robot_dog.mjx_align import MjxIndexMap, configure_mjx_model
 from robot_dog.training_spec import TrainingSpec
 
 
+def _quat_inv_rotate(q: jax.Array, v: jax.Array) -> jax.Array:
+    """Rotate world-frame vector ``v`` into the body frame defined by ``q=(w,x,y,z)``."""
+    q_norm = jp.maximum(jp.linalg.norm(q), 1e-8)
+    w = q[0] / q_norm
+    xyz = q[1:4] / q_norm
+    t = 2.0 * jp.cross(xyz, v)
+    return v - w * t + jp.cross(xyz, t)
+
+
+def _quat_to_projected_gravity(q: jax.Array) -> jax.Array:
+    """Project unit world gravity ``(0, 0, -1)`` into body frame (matches StateEstimator)."""
+    return _quat_inv_rotate(q, jp.array([0.0, 0.0, -1.0], dtype=jp.float32))
+
+
 def _sample_command(rng: jax.Array) -> jax.Array:
     """Sample body-frame velocity target ``(vx, vy, yaw_rate)``."""
     rng_vx, rng_vy, rng_yaw, rng_stop = jax.random.split(rng, 4)
@@ -49,6 +63,13 @@ class Go2LocomotionEnv(Env):
         mj_model = mujoco.MjModel.from_xml_path(str(GO2_MJX_SCENE_XML))
         self.idx_map: MjxIndexMap = configure_mjx_model(mj_model, self.spec)
 
+        # Improve float32 MJX contact stability and T4 speed: use condim=3 sliding friction
+        # on floor/feet and enough solver iterations for stiff PD at sim_dt=0.004.
+        for gid in (self.idx_map.floor_geom_id, *self.idx_map.foot_geom_ids):
+            mj_model.geom_condim[gid] = 3
+        mj_model.opt.iterations = 4
+        mj_model.opt.ls_iterations = 8
+
         key_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_KEY, "home")
         if key_id >= 0:
             init_qpos = jp.array(mj_model.key_qpos[key_id], dtype=jp.float32)
@@ -59,7 +80,6 @@ class Go2LocomotionEnv(Env):
         self._qpos_adrs = jp.array(self.idx_map.qpos_adrs, dtype=jp.int32)
         self._dof_adrs = jp.array(self.idx_map.dof_adrs, dtype=jp.int32)
         self._actuator_ids = jp.array(self.idx_map.actuator_ids, dtype=jp.int32)
-        self._world_g = jp.array([0.0, 0.0, -1.0], dtype=jp.float32)
 
         self.sys = mjx.put_model(mj_model)
         self._substeps = self.spec.physics_substeps
@@ -87,9 +107,10 @@ class Go2LocomotionEnv(Env):
         last_action: jax.Array,
         rng: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        imu_rot = data.site_xmat[self.idx_map.imu_site_id].reshape(3, 3)
-        gyro = imu_rot.T @ data.cvel[self.idx_map.base_body_id, :3]
-        proj_g = imu_rot.T @ self._world_g
+        # Post-step qpos/qvel are already at t + policy_dt (verified exact match to IMU site).
+        q_base = data.qpos[3:7]
+        gyro = data.qvel[3:6]
+        proj_g = _quat_to_projected_gravity(q_base)
         q_rel = data.qpos[self._qpos_adrs] - self._default_q
         dq = data.qvel[self._dof_adrs]
 
@@ -177,23 +198,19 @@ class Go2LocomotionEnv(Env):
             )
             data = data.replace(qvel=data.qvel.at[:2].add(jp.where(do_push, dv, jp.zeros(2))))
 
-        # Apply 1 substep (4 ms) action delay during DR to match SITL's 2 ms sensor lag,
-        # then fresh_targets for remaining substeps.
+        # Single unified lax.scan avoids compiling mjx.step twice plus an extra mjx.forward.
+        # During DR, substep 0 uses prev_last_action (4 ms delay ~ 2 ms SITL sensor lag).
+        fresh_seq = jp.broadcast_to(fresh_targets, (self._substeps, self.spec.action_dim))
         if self.spec.enable_domain_randomization and self._substeps > 1:
-            data = data.replace(ctrl=data.ctrl.at[self._actuator_ids].set(delayed_targets))
-            data = mjx.step(self.sys, data)
-            data = data.replace(ctrl=data.ctrl.at[self._actuator_ids].set(fresh_targets))
-            remaining_substeps = self._substeps - 1
+            ctrl_seq = fresh_seq.at[0].set(delayed_targets)
         else:
-            data = data.replace(ctrl=data.ctrl.at[self._actuator_ids].set(fresh_targets))
-            remaining_substeps = self._substeps
+            ctrl_seq = fresh_seq
 
-        def _substep(d: mjx.Data, _: Any) -> tuple[mjx.Data, None]:
+        def _substep(d: mjx.Data, target: jax.Array) -> tuple[mjx.Data, None]:
+            d = d.replace(ctrl=d.ctrl.at[self._actuator_ids].set(target))
             return mjx.step(self.sys, d), None
 
-        data, _ = jax.lax.scan(_substep, data, None, length=remaining_substeps)
-        # Re-run forward so site_xmat, xmat, and cvel match post-step qpos/qvel at t + policy_dt.
-        data = mjx.forward(self.sys, data)
+        data, _ = jax.lax.scan(_substep, data, ctrl_seq)
 
         # Resample velocity command every 250 policy steps (5.0 s).
         resample = (step_idx % 250) == 0
@@ -201,10 +218,9 @@ class Go2LocomotionEnv(Env):
 
         obs, proj_g = self._compute_obs(data, cmd, raw_action, rng_obs)
 
-        # Body-frame base linear/angular velocity for reward terms.
-        base_rot = data.xmat[self.idx_map.base_body_id].reshape(3, 3)
-        local_linvel = base_rot.T @ data.qvel[:3]
-        local_angvel = base_rot.T @ data.cvel[self.idx_map.base_body_id, :3]
+        # Body-frame base linear/angular velocity directly from post-step qpos/qvel.
+        local_linvel = _quat_inv_rotate(data.qpos[3:7], data.qvel[:3])
+        local_angvel = data.qvel[3:6]
 
         lin_err_sq = jp.sum(jp.square(local_linvel[:2] - cmd[:2]))
         yaw_err_sq = jp.square(local_angvel[2] - cmd[2])
@@ -212,28 +228,44 @@ class Go2LocomotionEnv(Env):
         tracking_yaw = jp.exp(-yaw_err_sq / 0.25)
 
         orientation_pen = jp.sum(jp.square(proj_g[:2]))
+        height_pen = jp.square(data.qpos[2] - 0.28)
         z_vel_pen = jp.square(local_linvel[2])
         angvel_xy_pen = jp.sum(jp.square(local_angvel[:2]))
         torque_sq = jp.sum(jp.square(data.actuator_force[self._actuator_ids]))
         action_rate = jp.sum(jp.square(raw_action - prev_last_action))
-        pose_pen = jp.sum(jp.square(data.qpos[self._qpos_adrs] - self._default_q))
+        pose_dev = jp.sum(jp.square(data.qpos[self._qpos_adrs] - self._default_q))
+        is_stand_cmd = jp.linalg.norm(cmd) < 0.05
+        pose_weight = jp.where(is_stand_cmd, 0.5, 0.05)
 
+        has_nan = (
+            jp.isnan(data.qpos).any()
+            | jp.isnan(data.qvel).any()
+            | jp.isnan(obs).any()
+            | jp.isinf(data.qvel).any()
+            | jp.isinf(data.qpos).any()
+        )
         tilt = jp.arccos(jp.clip(-proj_g[2], -1.0, 1.0))
         fallen = (tilt > MAX_TILT_RAD) | (data.qpos[2] < 0.14)
         # Let Brax EpisodeWrapper own episode_length truncation & value bootstrapping.
-        done = fallen.astype(jp.float32)
+        done = jp.where(fallen | has_nan, 1.0, 0.0)
 
         reward = (
             1.5 * tracking_lin
             + 0.75 * tracking_yaw
             - 2.0 * orientation_pen
+            - 2.0 * height_pen
             - 1.0 * z_vel_pen
             - 0.05 * angvel_xy_pen
             - 1e-4 * torque_sq
             - 0.02 * action_rate
-            - 0.05 * pose_pen
+            - pose_weight * pose_dev
             - 5.0 * fallen.astype(jp.float32)
         ) * self.spec.policy_dt
+
+        # Sanitize obs/reward/metrics so a single diverging env cannot poison PPO normalizer.
+        obs = jp.where(has_nan, jp.zeros_like(obs), jp.clip(obs, -100.0, 100.0))
+        reward = jp.where(has_nan, jp.array(-5.0 * self.spec.policy_dt), reward)
+        raw_action_safe = jp.where(has_nan, jp.zeros_like(raw_action), raw_action)
 
         # Preserve wrapper-owned keys in state.info and state.metrics (Brax scan invariant).
         info = {
@@ -241,17 +273,17 @@ class Go2LocomotionEnv(Env):
             "rng": rng,
             "cmd": cmd,
             "init_cmd": state.info["init_cmd"],
-            "last_action": raw_action,
+            "last_action": raw_action_safe,
             "step": step_idx,
         }
         metrics = {
             **state.metrics,
-            "tracking_lin": tracking_lin,
-            "tracking_yaw": tracking_yaw,
-            "lin_vel_err": jp.sqrt(lin_err_sq),
-            "yaw_vel_err": jp.sqrt(yaw_err_sq),
-            "torque_sq": torque_sq,
-            "base_height": data.qpos[2],
+            "tracking_lin": jp.nan_to_num(tracking_lin, nan=0.0, posinf=0.0, neginf=0.0),
+            "tracking_yaw": jp.nan_to_num(tracking_yaw, nan=0.0, posinf=0.0, neginf=0.0),
+            "lin_vel_err": jp.nan_to_num(jp.sqrt(lin_err_sq), nan=0.0, posinf=0.0, neginf=0.0),
+            "yaw_vel_err": jp.nan_to_num(jp.sqrt(yaw_err_sq), nan=0.0, posinf=0.0, neginf=0.0),
+            "torque_sq": jp.nan_to_num(torque_sq, nan=0.0, posinf=0.0, neginf=0.0),
+            "base_height": jp.nan_to_num(data.qpos[2], nan=0.0, posinf=0.0, neginf=0.0),
         }
         return state.replace(
             pipeline_state=data,
@@ -356,7 +388,9 @@ def train_go2_ppo(
     make_inference_fn, params, metrics = ppo_train.train(
         environment=env,
         num_timesteps=num_timesteps,
-        num_evals=10,
+        num_evals=6,
+        num_eval_envs=128,
+        deterministic_eval=True,
         reward_scaling=1.0,
         episode_length=env.episode_length,
         normalize_observations=True,
@@ -367,6 +401,8 @@ def train_go2_ppo(
         discounting=0.97,
         learning_rate=3e-4,
         entropy_cost=1e-2,
+        clipping_epsilon=0.2,
+        max_grad_norm=1.0,
         num_envs=num_envs,
         batch_size=256,
         seed=seed,

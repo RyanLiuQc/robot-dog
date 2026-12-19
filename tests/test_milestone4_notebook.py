@@ -44,11 +44,16 @@ def test_go2_mjx_env_syntax_and_contracts() -> None:
     assert "policy_hidden_layer_sizes=cfg.hidden_dims" in source
     assert "foot_geom_ids" in source
     assert "floor_geom_id" in source
-    # Regression guards for M4 adversarial audit fixes:
+    # Regression guards for M4 adversarial audit & NaN/throughput hardening:
     assert "self.sys = mjx.put_model" in source
     assert "def sys(" not in source
     assert "self._mjx_model" not in source
+    assert "_quat_to_projected_gravity" in source
+    assert "geom_condim" in source
+    assert "has_nan" in source
+    assert "max_grad_norm=1.0" in source
     assert "mjx.forward(self.sys, data)" in source
+    assert "jax.lax.scan(_substep, data, ctrl_seq)" in source
     assert "was_reset = " in source
     assert "**state.info" in source
     assert "**state.metrics" in source
