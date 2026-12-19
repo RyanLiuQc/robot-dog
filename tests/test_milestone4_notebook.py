@@ -9,6 +9,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = REPO_ROOT / "training" / "go2_mjx_env.py"
+COLAB_SCRIPT_PATH = REPO_ROOT / "training" / "train_colab.py"
 NB_PATH = REPO_ROOT / "training" / "train_go2_mjx.ipynb"
 
 
@@ -64,3 +65,12 @@ def test_colab_notebook_valid_json_syntax_and_imports() -> None:
         cleaned = _strip_ipython_magics(raw_src)
         tree = ast.parse(cleaned, filename=f"cell_{idx}.py")
         _check_robot_dog_imports(tree)
+
+
+def test_train_colab_script_syntax_and_imports() -> None:
+    source = COLAB_SCRIPT_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(COLAB_SCRIPT_PATH))
+    _check_robot_dog_imports(tree)
+    assert "train_go2_ppo" in source
+    assert "export_brax_ppo_to_onnx" in source
+    assert "COLAB_TRAIN_OK" in source

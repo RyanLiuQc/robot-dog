@@ -1,0 +1,120 @@
+"""Headless Colab CLI training entrypoint for Unitree Go2 MuJoCo MJX PPO.
+
+Run via ``google-colab-cli``:
+    colab exec --session go2-train --timeout 0 \\
+        --env GO2_DR=1 --env GO2_TIMESTEPS=30000000 --env GO2_NUM_ENVS=2048 \\
+        --file training/train_colab.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+import jax
+import numpy as np
+
+
+def main() -> None:
+    repo_dir = Path(os.environ.get("GO2_REPO_DIR", "/content/robot-dog"))
+    if repo_dir.is_dir() and str(repo_dir) not in sys.path:
+        sys.path.insert(0, str(repo_dir))
+
+    from robot_dog.policy import OnnxPolicy
+    from robot_dog.training_export import (
+        export_brax_ppo_to_onnx,
+        extract_brax_ppo_weights,
+        save_mlp_checkpoint_npz,
+    )
+    from robot_dog.training_spec import TrainingSpec
+    from training.go2_mjx_env import train_go2_ppo
+
+    enable_dr = os.environ.get("GO2_DR", "1").strip() not in ("0", "false", "False", "no")
+    num_timesteps = int(os.environ.get("GO2_TIMESTEPS", "30000000"))
+    num_envs = int(os.environ.get("GO2_NUM_ENVS", "2048"))
+    seed = int(os.environ.get("GO2_SEED", "0"))
+    tag = "dr" if enable_dr else "baseline"
+
+    devices = jax.devices()
+    print(f"JAX devices: {devices}", flush=True)
+    if not any(d.platform == "gpu" for d in devices):
+        print("WARNING: No GPU device detected; training on CPU will be slow!", flush=True)
+
+    spec = TrainingSpec(enable_domain_randomization=enable_dr)
+    print(
+        f"Starting Go2 MJX PPO run | tag={tag} | steps={num_timesteps:,} | "
+        f"envs={num_envs} | seed={seed} | dr={enable_dr}",
+        flush=True,
+    )
+
+    t0 = time.monotonic()
+
+    def progress_fn(num_steps: int, metrics: dict) -> None:
+        elapsed = time.monotonic() - t0
+        reward = float(metrics.get("eval/episode_reward", 0.0))
+        lin_err = float(metrics.get("eval/episode_lin_vel_err", 0.0))
+        print(
+            f"[{elapsed:6.1f}s] steps={num_steps:>10,} | "
+            f"reward={reward:8.2f} | lin_vel_err={lin_err:.3f} m/s",
+            flush=True,
+        )
+
+    make_inference_fn, params, final_metrics, _env = train_go2_ppo(
+        spec,
+        num_timesteps=num_timesteps,
+        num_envs=num_envs,
+        seed=seed,
+        progress_fn=progress_fn,
+    )
+    wall_s = time.monotonic() - t0
+    print(f"Training completed in {wall_s:.1f}s ({wall_s / 60.0:.2f} min)", flush=True)
+    print(f"Final metrics: {final_metrics}", flush=True)
+
+    normalizer_state, policy_params = params[0], params[1]
+    out_dir = repo_dir / "models"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    onnx_path = export_brax_ppo_to_onnx(
+        out_dir / f"go2_policy_{tag}.onnx",
+        normalizer_state,
+        policy_params,
+        spec=spec,
+        extra_metadata={
+            "seed": str(seed),
+            "timesteps": str(num_timesteps),
+            "train_wall_s": f"{wall_s:.1f}",
+        },
+    )
+    mean, std, layers = extract_brax_ppo_weights(normalizer_state, policy_params)
+    npz_path = save_mlp_checkpoint_npz(
+        out_dir / f"go2_policy_{tag}.npz",
+        mean,
+        std,
+        layers,
+        spec=spec,
+    )
+
+    # Verify exact JAX-to-ONNX parity on 16 random observations.
+    jax_policy = make_inference_fn(params, deterministic=True)
+    onnx_policy = OnnxPolicy(onnx_path)
+    rng = jax.random.PRNGKey(42)
+    scale = spec.action_clip if spec.output_tanh else 1.0
+    max_diff = 0.0
+    for _ in range(16):
+        rng, k1, k2 = jax.random.split(rng, 3)
+        obs = jax.random.normal(k1, (spec.obs_dim,))
+        jax_act = np.asarray(jax_policy(obs, k2)[0], dtype=np.float32) * scale
+        onnx_act = onnx_policy.infer(np.asarray(obs, dtype=np.float32))
+        max_diff = max(max_diff, float(np.max(np.abs(jax_act - onnx_act))))
+
+    print(f"Saved ONNX: {onnx_path} ({onnx_path.stat().st_size} bytes)", flush=True)
+    print(f"Saved NPZ : {npz_path} ({npz_path.stat().st_size} bytes)", flush=True)
+    print(f"Max |JAX - ONNX| diff across 16 random obs: {max_diff:.6f}", flush=True)
+    assert max_diff < 1e-4, f"Export parity mismatch: {max_diff}"
+    print("COLAB_TRAIN_OK", flush=True)
+
+
+if __name__ == "__main__":
+    main()
