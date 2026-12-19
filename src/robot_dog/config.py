@@ -15,6 +15,7 @@ ASSETS_DIR: Path = REPO_ROOT / "assets"
 GO2_DIR: Path = ASSETS_DIR / "unitree_go2"
 GO2_MODEL_XML: Path = GO2_DIR / "go2.xml"
 GO2_SCENE_XML: Path = GO2_DIR / "scene.xml"
+GO2_ROUGH_SCENE_XML: Path = GO2_DIR / "scene_rough.xml"
 MODELS_DIR: Path = REPO_ROOT / "models"
 
 # Control & simulation rates (matching blueprint.md)
@@ -59,6 +60,9 @@ ACTUATOR_NAMES: tuple[str, ...] = (
     "RR_thigh",
     "RR_calf",
 )
+
+# Foot collision geom names in assets/unitree_go2/go2.xml (priority=1 over floor).
+FOOT_GEOM_NAMES: tuple[str, ...] = ("FL", "FR", "RL", "RR")
 
 # Matching <key name="home"> in assets/unitree_go2/go2.xml
 DEFAULT_JOINT_ANGLES: tuple[float, ...] = (
