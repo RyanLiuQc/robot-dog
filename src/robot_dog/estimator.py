@@ -1,0 +1,171 @@
+"""Proprioceptive state estimator and 45-dim RL observation builder.
+
+IMPORTANT: This module MUST NOT import ``mujoco`` so the onboard controller
+process stays strictly decoupled from the simulator.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from robot_dog.config import (
+    ACTION_DIM,
+    DEFAULT_JOINT_ANGLES,
+    MAX_TILT_RAD,
+    NUM_JOINTS,
+    OBS_DIM,
+)
+from robot_dog.protocol import SensorState
+
+_DEFAULT_Q = np.asarray(DEFAULT_JOINT_ANGLES, dtype=np.float64)
+
+
+def quat_to_projected_gravity(quat: tuple[float, float, float, float]) -> np.ndarray:
+    """Rotate world gravity ``(0, 0, -1)`` into the body/IMU frame using ``(w, x, y, z)``.
+
+    Returns a unit vector ``(3,)`` equal to ``R(q).T @ [0, 0, -1]``.
+    """
+    q = np.asarray(quat, dtype=np.float64)
+    if q.shape != (4,) or not np.all(np.isfinite(q)):
+        raise ValueError(f"quat must be 4 finite floats, got {quat!r}")
+    norm = float(np.linalg.norm(q))
+    if norm <= 0.0:
+        raise ValueError("quat must have non-zero norm")
+    w, x, y, z = q / norm
+    gx = 2.0 * (w * y - x * z)
+    gy = -2.0 * (y * z + w * x)
+    gz = 2.0 * (x * x + y * y) - 1.0
+    return np.array([gx, gy, gz], dtype=np.float64)
+
+
+def tilt_from_projected_gravity(proj_g: np.ndarray) -> float:
+    """Compute tilt angle (radians) from upright given projected gravity vector."""
+    arr = np.asarray(proj_g, dtype=np.float64)
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise ValueError(f"proj_g must be shape (3,) finite, got {proj_g!r}")
+    norm = float(np.linalg.norm(arr))
+    if norm <= 0.0:
+        raise ValueError("proj_g must have non-zero norm")
+    cos_theta = float(np.clip(-arr[2] / norm, -1.0, 1.0))
+    return float(math.acos(cos_theta))
+
+
+@dataclass(frozen=True)
+class StateEstimate:
+    """Filtered proprioceptive estimate and packed 45-dim float32 policy observation."""
+
+    projected_gravity: np.ndarray
+    gyro: np.ndarray
+    joint_pos: np.ndarray
+    joint_vel: np.ndarray
+    tilt_rad: float
+    is_fallen: bool
+    obs: np.ndarray
+
+
+class StateEstimator:
+    """Builds strictly proprioceptive state estimates and RL observations (500 Hz).
+
+    Observation layout (``OBS_DIM = 45``, float32):
+      - ``[0:3]``   gyro (rad/s, optional EMA)
+      - ``[3:6]``   projected gravity (unit body-frame vector)
+      - ``[6:9]``   commanded velocity ``(vx, vy, yaw_rate)``
+      - ``[9:21]``  ``joint_pos - DEFAULT_JOINT_ANGLES`` (rad)
+      - ``[21:33]`` ``joint_vel`` (rad/s, optional EMA)
+      - ``[33:45]`` ``last_action``
+    """
+
+    def __init__(
+        self,
+        *,
+        ema_alpha: float = 1.0,
+        max_tilt_rad: float = MAX_TILT_RAD,
+    ) -> None:
+        if (
+            isinstance(ema_alpha, bool)
+            or not isinstance(ema_alpha, (int, float))
+            or not math.isfinite(ema_alpha)
+            or not (0.0 < float(ema_alpha) <= 1.0)
+        ):
+            raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha!r}")
+        if (
+            isinstance(max_tilt_rad, bool)
+            or not isinstance(max_tilt_rad, (int, float))
+            or not math.isfinite(max_tilt_rad)
+            or not (0.0 < float(max_tilt_rad) <= math.pi)
+        ):
+            raise ValueError(f"max_tilt_rad must be in (0, pi], got {max_tilt_rad!r}")
+
+        self._ema_alpha = float(ema_alpha)
+        self._max_tilt_rad = float(max_tilt_rad)
+        self._filtered_gyro: np.ndarray | None = None
+        self._filtered_joint_vel: np.ndarray | None = None
+
+    @property
+    def ema_alpha(self) -> float:
+        return self._ema_alpha
+
+    @property
+    def max_tilt_rad(self) -> float:
+        return self._max_tilt_rad
+
+    def reset(self) -> None:
+        self._filtered_gyro = None
+        self._filtered_joint_vel = None
+
+    def update(
+        self,
+        sensor: SensorState,
+        velocity_cmd: tuple[float, float, float],
+        last_action: np.ndarray,
+    ) -> StateEstimate:
+        cmd = np.asarray(velocity_cmd, dtype=np.float64)
+        if cmd.shape != (3,) or not np.all(np.isfinite(cmd)):
+            raise ValueError(f"velocity_cmd must be 3 finite floats, got {velocity_cmd!r}")
+
+        act = np.asarray(last_action, dtype=np.float64)
+        if act.shape != (ACTION_DIM,) or not np.all(np.isfinite(act)):
+            raise ValueError(f"last_action must be shape ({ACTION_DIM},) finite")
+
+        proj_g = quat_to_projected_gravity(sensor.imu_quat)
+        tilt_rad = tilt_from_projected_gravity(proj_g)
+        is_fallen = tilt_rad > self._max_tilt_rad
+
+        raw_gyro = np.asarray(sensor.imu_gyro, dtype=np.float64)
+        raw_q = np.asarray(sensor.joint_pos, dtype=np.float64)
+        raw_dq = np.asarray(sensor.joint_vel, dtype=np.float64)
+
+        if self._filtered_gyro is None or self._ema_alpha == 1.0:
+            gyro = raw_gyro.copy()
+            joint_vel = raw_dq.copy()
+        else:
+            a = self._ema_alpha
+            gyro = a * raw_gyro + (1.0 - a) * self._filtered_gyro
+            joint_vel = a * raw_dq + (1.0 - a) * self._filtered_joint_vel
+
+        self._filtered_gyro = gyro.copy()
+        self._filtered_joint_vel = joint_vel.copy()
+
+        q_rel = raw_q - _DEFAULT_Q
+        obs = np.empty(OBS_DIM, dtype=np.float32)
+        obs[0:3] = gyro
+        obs[3:6] = proj_g
+        obs[6:9] = cmd
+        obs[9 : 9 + NUM_JOINTS] = q_rel
+        obs[9 + NUM_JOINTS : 9 + 2 * NUM_JOINTS] = joint_vel
+        obs[9 + 2 * NUM_JOINTS : OBS_DIM] = act
+        if not np.all(np.isfinite(obs)):
+            raise ValueError("Constructed observation contains non-finite values")
+
+        return StateEstimate(
+            projected_gravity=proj_g,
+            gyro=gyro,
+            joint_pos=raw_q.copy(),
+            joint_vel=joint_vel,
+            tilt_rad=tilt_rad,
+            is_fallen=is_fallen,
+            obs=obs,
+        )

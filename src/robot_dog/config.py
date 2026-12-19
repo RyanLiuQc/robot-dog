@@ -100,6 +100,13 @@ DEFAULT_KP: float = 20.0
 DEFAULT_KD: float = 0.5
 ACTION_SCALE: float = 0.25
 
+# RL observation/action contract and onboard controller safety defaults
+OBS_DIM: int = 45  # 3 gyro + 3 proj_g + 3 cmd_vel + 12 q_rel + 12 dq + 12 last_action
+ACTION_DIM: int = NUM_JOINTS
+ACTION_CLIP: float = 2.0  # ±2.0 * 0.25 = ±0.5 rad around DEFAULT_JOINT_ANGLES
+MAX_TILT_RAD: float = 1.05  # ~60 deg fall/safety cutoff
+OPERATOR_TIMEOUT_S: float = 0.5  # zero stale velocity commands after 500 ms
+
 # Default localhost ZeroMQ TCP endpoints
 DEFAULT_SENSOR_ADDR: str = "tcp://127.0.0.1:5555"
 DEFAULT_MOTOR_ADDR: str = "tcp://127.0.0.1:5556"
