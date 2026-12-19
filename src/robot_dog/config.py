@@ -1,0 +1,134 @@
+"""Shared robot constants, control rates, paths, and ZeroMQ endpoint configuration.
+
+IMPORTANT: This module MUST NOT import ``mujoco`` so the onboard controller
+process stays strictly decoupled from the simulator.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+# Repository paths
+REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+ASSETS_DIR: Path = REPO_ROOT / "assets"
+GO2_DIR: Path = ASSETS_DIR / "unitree_go2"
+GO2_MODEL_XML: Path = GO2_DIR / "go2.xml"
+GO2_SCENE_XML: Path = GO2_DIR / "scene.xml"
+MODELS_DIR: Path = REPO_ROOT / "models"
+
+# Control & simulation rates (matching blueprint.md)
+SIM_DT: float = 0.001  # 1000 Hz MuJoCo physics step
+CONTROL_DT: float = 0.002  # 500 Hz sensor / PD actuator tick
+POLICY_DT: float = 0.02  # 50 Hz RL policy inference tick
+OPERATOR_DT: float = 0.05  # 20 Hz operator command / telemetry tick
+
+PHYSICS_SUBSTEPS: int = 2  # SIM_DT * 2 == CONTROL_DT
+POLICY_DECIMATION: int = 10  # CONTROL_DT * 10 == POLICY_DT
+WATCHDOG_TIMEOUT_S: float = 0.05  # Plant goes limp if controller stalls > 50 ms
+
+NUM_JOINTS: int = 12
+
+# Exact ordering from assets/unitree_go2/go2.xml
+JOINT_NAMES: tuple[str, ...] = (
+    "FL_hip_joint",
+    "FL_thigh_joint",
+    "FL_calf_joint",
+    "FR_hip_joint",
+    "FR_thigh_joint",
+    "FR_calf_joint",
+    "RL_hip_joint",
+    "RL_thigh_joint",
+    "RL_calf_joint",
+    "RR_hip_joint",
+    "RR_thigh_joint",
+    "RR_calf_joint",
+)
+
+ACTUATOR_NAMES: tuple[str, ...] = (
+    "FL_hip",
+    "FL_thigh",
+    "FL_calf",
+    "FR_hip",
+    "FR_thigh",
+    "FR_calf",
+    "RL_hip",
+    "RL_thigh",
+    "RL_calf",
+    "RR_hip",
+    "RR_thigh",
+    "RR_calf",
+)
+
+# Matching <key name="home"> in assets/unitree_go2/go2.xml
+DEFAULT_JOINT_ANGLES: tuple[float, ...] = (
+    0.0,
+    0.9,
+    -1.8,
+    0.0,
+    0.9,
+    -1.8,
+    0.0,
+    0.9,
+    -1.8,
+    0.0,
+    0.9,
+    -1.8,
+)
+
+# Peak motor torque limits (Nm) from <motor ctrlrange="..."> in assets/unitree_go2/go2.xml
+TORQUE_LIMITS: tuple[float, ...] = (
+    23.7,
+    23.7,
+    45.43,
+    23.7,
+    23.7,
+    45.43,
+    23.7,
+    23.7,
+    45.43,
+    23.7,
+    23.7,
+    45.43,
+)
+
+DEFAULT_KP: float = 20.0
+DEFAULT_KD: float = 0.5
+ACTION_SCALE: float = 0.25
+
+# Default localhost ZeroMQ TCP endpoints
+DEFAULT_SENSOR_ADDR: str = "tcp://127.0.0.1:5555"
+DEFAULT_MOTOR_ADDR: str = "tcp://127.0.0.1:5556"
+DEFAULT_OPERATOR_ADDR: str = "tcp://127.0.0.1:5557"
+DEFAULT_TELEMETRY_ADDR: str = "tcp://127.0.0.1:5558"
+DEFAULT_DISTURBANCE_ADDR: str = "tcp://127.0.0.1:5559"
+
+
+@dataclass(frozen=True)
+class ZmqEndpoints:
+    """ZeroMQ endpoint bundle shared by Plant, Controller, and Operator."""
+
+    sensor_addr: str = DEFAULT_SENSOR_ADDR
+    motor_addr: str = DEFAULT_MOTOR_ADDR
+    operator_addr: str = DEFAULT_OPERATOR_ADDR
+    telemetry_addr: str = DEFAULT_TELEMETRY_ADDR
+    disturbance_addr: str = DEFAULT_DISTURBANCE_ADDR
+
+    @classmethod
+    def from_ports(
+        cls,
+        sensor_port: int,
+        motor_port: int,
+        operator_port: int,
+        telemetry_port: int,
+        disturbance_port: int,
+        host: str = "127.0.0.1",
+    ) -> ZmqEndpoints:
+        """Build localhost endpoints from explicit ports (useful for isolated tests)."""
+        return cls(
+            sensor_addr=f"tcp://{host}:{sensor_port}",
+            motor_addr=f"tcp://{host}:{motor_port}",
+            operator_addr=f"tcp://{host}:{operator_port}",
+            telemetry_addr=f"tcp://{host}:{telemetry_port}",
+            disturbance_addr=f"tcp://{host}:{disturbance_port}",
+        )

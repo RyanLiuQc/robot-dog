@@ -1,0 +1,9 @@
+blueprint.md
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+models/*.onnx
+.DS_Store

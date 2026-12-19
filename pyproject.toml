@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robot-dog"
+version = "0.1.0"
+description = "Unitree Go2 rugged locomotion RL + decoupled multi-rate ZeroMQ SITL stack"
+requires-python = ">=3.10"
+dependencies = [
+    "mujoco>=3.2.0",
+    "pyzmq>=26.0.0",
+    "numpy>=1.26.0",
+    "onnxruntime>=1.19.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
