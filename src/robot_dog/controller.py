@@ -39,6 +39,7 @@ from robot_dog.protocol import (
     ZmqPublisher,
     ZmqSubscriber,
 )
+from robot_dog.training_spec import validate_onnx_metadata
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,7 @@ class OnboardController:
             max_tilt_rad=config.max_tilt_rad,
         )
         self.policy = OnnxPolicy(config.policy_path)
+        self.policy_meta_gains = validate_onnx_metadata(self.policy.metadata)
 
         self._kp_tuple = (float(config.kp),) * NUM_JOINTS
         self._kd_tuple = (float(config.kd),) * NUM_JOINTS
@@ -412,8 +414,8 @@ class OnboardController:
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unitree Go2 Onboard Controller (500/50 Hz ONNX)")
     parser.add_argument("--policy", type=Path, required=True, help="Path to exported policy.onnx")
-    parser.add_argument("--kp", type=float, default=DEFAULT_KP)
-    parser.add_argument("--kd", type=float, default=DEFAULT_KD)
+    parser.add_argument("--kp", type=float, default=None, help="Override PD kp (else metadata)")
+    parser.add_argument("--kd", type=float, default=None, help="Override PD kd (else metadata)")
     parser.add_argument("--ema-alpha", type=float, default=1.0)
     parser.add_argument("--max-tilt-rad", type=float, default=MAX_TILT_RAD)
     parser.add_argument("--max-ticks", type=int, default=None)
@@ -427,6 +429,9 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    meta_gains = validate_onnx_metadata(OnnxPolicy(args.policy).metadata)
+    kp = meta_gains.get("kp", DEFAULT_KP) if args.kp is None else args.kp
+    kd = meta_gains.get("kd", DEFAULT_KD) if args.kd is None else args.kd
     endpoints = ZmqEndpoints.from_ports(
         args.sensor_port,
         args.motor_port,
@@ -437,8 +442,8 @@ def main() -> None:
     config = ControllerConfig(
         policy_path=args.policy,
         endpoints=endpoints,
-        kp=args.kp,
-        kd=args.kd,
+        kp=kp,
+        kd=kd,
         ema_alpha=args.ema_alpha,
         max_tilt_rad=args.max_tilt_rad,
     )
