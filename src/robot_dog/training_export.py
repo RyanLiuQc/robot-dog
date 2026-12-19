@@ -44,7 +44,9 @@ def _extract_normalizer_stats(normalizer_state: Any) -> tuple[np.ndarray, np.nda
         raise ValueError("Normalizer mean/std must be finite")
     if np.any(std < 0.0):
         raise ValueError("Normalizer std must be >= 0")
-    return mean, np.maximum(std, 1e-6).astype(np.float32, copy=False)
+    # Match Brax running_statistics.normalize: replace exact zeros with 1.0.
+    safe_std = np.where(std == 0.0, 1.0, np.maximum(std, 1e-6)).astype(np.float32)
+    return mean, safe_std
 
 
 def extract_brax_ppo_weights(
@@ -165,7 +167,8 @@ def export_npz_to_onnx(
     cfg = spec if spec is not None else TrainingSpec()
     with np.load(Path(npz_path), allow_pickle=False) as data:
         obs_mean = data["obs_mean"]
-        obs_std = np.maximum(data["obs_std"], 1e-6).astype(np.float32)
+        raw_std = data["obs_std"]
+        obs_std = np.where(raw_std == 0.0, 1.0, np.maximum(raw_std, 1e-6)).astype(np.float32)
         num_layers = int(data["num_layers"])
         layers = [(data[f"W{i}"], data[f"b{i}"]) for i in range(num_layers)]
         meta = (

@@ -71,6 +71,14 @@ def configure_mjx_model(model: mujoco.MjModel, spec: TrainingSpec) -> MjxIndexMa
             raise ValueError(f"MJX model missing joint {jname!r} or actuator {aname!r}")
         if int(model.actuator_trnid[aid, 0]) != jid:
             raise ValueError(f"Actuator {aname!r} is not attached to joint {jname!r}")
+        if (
+            model.actuator_gaintype[aid] != mujoco.mjtGain.mjGAIN_FIXED
+            or model.actuator_biastype[aid] != mujoco.mjtBias.mjBIAS_AFFINE
+            or model.actuator_dyntype[aid] != mujoco.mjtDyn.mjDYN_NONE
+        ):
+            raise ValueError(
+                f"Actuator {aname!r} must use fixed gain, affine bias, and no dynamics"
+            )
 
         # Configure <general> actuator to exact PD law: tau = kp * (ctrl - q) - kd * dq
         model.actuator_gainprm[aid, :] = 0.0
@@ -83,10 +91,13 @@ def configure_mjx_model(model: mujoco.MjModel, spec: TrainingSpec) -> MjxIndexMa
         model.actuator_forcerange[aid, 1] = limit
 
         # Widen ctrlrange so target_pos is never silently clipped differently from ActuatorBank.
-        j_lo, j_hi = float(model.jnt_range[jid, 0]), float(model.jnt_range[jid, 1])
-        model.actuator_ctrllimited[aid] = 1
-        model.actuator_ctrlrange[aid, 0] = j_lo - 1.0
-        model.actuator_ctrlrange[aid, 1] = j_hi + 1.0
+        if model.jnt_limited[jid]:
+            j_lo, j_hi = float(model.jnt_range[jid, 0]), float(model.jnt_range[jid, 1])
+            model.actuator_ctrllimited[aid] = 1
+            model.actuator_ctrlrange[aid, 0] = j_lo - 1.0
+            model.actuator_ctrlrange[aid, 1] = j_hi + 1.0
+        else:
+            model.actuator_ctrllimited[aid] = 0
 
         qpos_adrs.append(int(model.jnt_qposadr[jid]))
         dof_adrs.append(int(model.jnt_dofadr[jid]))

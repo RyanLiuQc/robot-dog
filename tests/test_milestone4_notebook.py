@@ -43,6 +43,14 @@ def test_go2_mjx_env_syntax_and_contracts() -> None:
     assert "policy_hidden_layer_sizes=cfg.hidden_dims" in source
     assert "foot_geom_ids" in source
     assert "floor_geom_id" in source
+    # Regression guards for M4 adversarial audit fixes:
+    assert "self.sys = mjx.put_model" in source
+    assert "def sys(" not in source
+    assert "self._mjx_model" not in source
+    assert "mjx.forward(self.sys, data)" in source
+    assert "was_done = state.done > 0.5" in source
+    assert "step_idx >= self.episode_length" not in source
+    assert "body_inertia" in source
 
 
 def test_colab_notebook_valid_json_syntax_and_imports() -> None:

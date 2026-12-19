@@ -61,7 +61,7 @@ class Go2LocomotionEnv(Env):
         self._actuator_ids = jp.array(self.idx_map.actuator_ids, dtype=jp.int32)
         self._world_g = jp.array([0.0, 0.0, -1.0], dtype=jp.float32)
 
-        self._mjx_model = mjx.put_model(mj_model)
+        self.sys = mjx.put_model(mj_model)
         self._substeps = self.spec.physics_substeps
 
     @property
@@ -79,10 +79,6 @@ class Go2LocomotionEnv(Env):
     @property
     def backend(self) -> str:
         return "mjx"
-
-    @property
-    def sys(self) -> Any:
-        return self._mjx_model
 
     def _compute_obs(
         self,
@@ -114,13 +110,13 @@ class Go2LocomotionEnv(Env):
             qpos = qpos.at[self._qpos_adrs].add(
                 jax.random.uniform(rng_pose, (self.spec.action_dim,), minval=-0.05, maxval=0.05)
             )
-        qvel = jp.zeros(self._mjx_model.nv, dtype=jp.float32)
-        ctrl = jp.zeros(self._mjx_model.nu, dtype=jp.float32).at[self._actuator_ids].set(
+        qvel = jp.zeros(self.sys.nv, dtype=jp.float32)
+        ctrl = jp.zeros(self.sys.nu, dtype=jp.float32).at[self._actuator_ids].set(
             self._default_q
         )
 
-        data = mjx.make_data(self._mjx_model).replace(qpos=qpos, qvel=qvel, ctrl=ctrl)
-        data = mjx.forward(self._mjx_model, data)
+        data = mjx.make_data(self.sys).replace(qpos=qpos, qvel=qvel, ctrl=ctrl)
+        data = mjx.forward(self.sys, data)
 
         cmd = _sample_command(rng_cmd)
         last_action = jp.zeros(self.spec.action_dim, dtype=jp.float32)
@@ -129,8 +125,8 @@ class Go2LocomotionEnv(Env):
         info = {
             "rng": rng,
             "cmd": cmd,
+            "init_cmd": cmd,
             "last_action": last_action,
-            "prev_action": last_action,
             "step": jp.array(0, dtype=jp.int32),
         }
         metrics = {
@@ -144,8 +140,17 @@ class Go2LocomotionEnv(Env):
         return State(data, obs, jp.array(0.0), jp.array(0.0), metrics, info)
 
     def step(self, state: State, action: jax.Array) -> State:
+        # Brax AutoResetWrapper resets pipeline_state/obs without resetting info;
+        # clear per-episode info fields whenever the previous step terminated.
+        was_done = state.done > 0.5
+        prev_step = jp.where(was_done, jp.array(0, dtype=jp.int32), state.info["step"])
+        prev_last_action = jp.where(
+            was_done, jp.zeros_like(state.info["last_action"]), state.info["last_action"]
+        )
+        prev_cmd = jp.where(was_done, state.info["init_cmd"], state.info["cmd"])
+
         rng, rng_cmd, rng_push, rng_obs = jax.random.split(state.info["rng"], 4)
-        step_idx = state.info["step"] + 1
+        step_idx = prev_step + 1
 
         # Match export_brax_ppo_to_onnx: NormalTanhDistribution outputs (-1, 1),
         # scaled by action_clip (2.0) -> (-2, 2), then * action_scale (0.25) -> ±0.5 rad.
@@ -154,10 +159,8 @@ class Go2LocomotionEnv(Env):
             if self.spec.output_tanh
             else jp.clip(action, -self.spec.action_clip, self.spec.action_clip)
         )
-        applied_action = (
-            state.info["prev_action"] if self.spec.enable_domain_randomization else raw_action
-        )
-        motor_targets = self._default_q + self.spec.action_scale * applied_action
+        delayed_targets = self._default_q + self.spec.action_scale * prev_last_action
+        fresh_targets = self._default_q + self.spec.action_scale * raw_action
 
         data = state.pipeline_state
         # Random lateral velocity shove during DR training (every ~3 s on average).
@@ -173,17 +176,27 @@ class Go2LocomotionEnv(Env):
             )
             data = data.replace(qvel=data.qvel.at[:2].add(jp.where(do_push, dv, jp.zeros(2))))
 
-        ctrl = data.ctrl.at[self._actuator_ids].set(motor_targets)
-        data = data.replace(ctrl=ctrl)
+        # Apply 1 substep (4 ms) action delay during DR to match SITL's 2 ms sensor lag,
+        # then fresh_targets for remaining substeps.
+        if self.spec.enable_domain_randomization and self._substeps > 1:
+            data = data.replace(ctrl=data.ctrl.at[self._actuator_ids].set(delayed_targets))
+            data = mjx.step(self.sys, data)
+            data = data.replace(ctrl=data.ctrl.at[self._actuator_ids].set(fresh_targets))
+            remaining_substeps = self._substeps - 1
+        else:
+            data = data.replace(ctrl=data.ctrl.at[self._actuator_ids].set(fresh_targets))
+            remaining_substeps = self._substeps
 
         def _substep(d: mjx.Data, _: Any) -> tuple[mjx.Data, None]:
-            return mjx.step(self._mjx_model, d), None
+            return mjx.step(self.sys, d), None
 
-        data, _ = jax.lax.scan(_substep, data, None, length=self._substeps)
+        data, _ = jax.lax.scan(_substep, data, None, length=remaining_substeps)
+        # Re-run forward so site_xmat, xmat, and cvel match post-step qpos/qvel at t + policy_dt.
+        data = mjx.forward(self.sys, data)
 
         # Resample velocity command every 250 policy steps (5.0 s).
         resample = (step_idx % 250) == 0
-        cmd = jp.where(resample, _sample_command(rng_cmd), state.info["cmd"])
+        cmd = jp.where(resample, _sample_command(rng_cmd), prev_cmd)
 
         obs, proj_g = self._compute_obs(data, cmd, raw_action, rng_obs)
 
@@ -201,12 +214,13 @@ class Go2LocomotionEnv(Env):
         z_vel_pen = jp.square(local_linvel[2])
         angvel_xy_pen = jp.sum(jp.square(local_angvel[:2]))
         torque_sq = jp.sum(jp.square(data.actuator_force[self._actuator_ids]))
-        action_rate = jp.sum(jp.square(raw_action - state.info["last_action"]))
+        action_rate = jp.sum(jp.square(raw_action - prev_last_action))
         pose_pen = jp.sum(jp.square(data.qpos[self._qpos_adrs] - self._default_q))
 
         tilt = jp.arccos(jp.clip(-proj_g[2], -1.0, 1.0))
         fallen = (tilt > MAX_TILT_RAD) | (data.qpos[2] < 0.14)
-        done = jp.where(fallen | (step_idx >= self.episode_length), 1.0, 0.0)
+        # Let Brax EpisodeWrapper own episode_length truncation & value bootstrapping.
+        done = fallen.astype(jp.float32)
 
         reward = (
             1.5 * tracking_lin
@@ -223,8 +237,8 @@ class Go2LocomotionEnv(Env):
         info = {
             "rng": rng,
             "cmd": cmd,
+            "init_cmd": state.info["init_cmd"],
             "last_action": raw_action,
-            "prev_action": raw_action,
             "step": step_idx,
         }
         metrics = {
@@ -239,7 +253,6 @@ class Go2LocomotionEnv(Env):
 
 
 def make_domain_randomization_fn(
-    sys: mjx.Model,
     idx_map: MjxIndexMap,
     spec: TrainingSpec,
 ) -> Callable[[mjx.Model, jax.Array], tuple[mjx.Model, mjx.Model]]:
@@ -247,41 +260,47 @@ def make_domain_randomization_fn(
     friction_geom_ids = jp.array([idx_map.floor_geom_id, *idx_map.foot_geom_ids], dtype=jp.int32)
     act_ids = jp.array(idx_map.actuator_ids, dtype=jp.int32)
 
-    def rand_env(rng: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        r_fric, r_mass, r_kp, r_kd = jax.random.split(rng, 4)
-        mu = jax.random.uniform(
-            r_fric, (), minval=spec.friction_range[0], maxval=spec.friction_range[1]
-        )
-        mass_delta = jax.random.uniform(
-            r_mass, (), minval=spec.mass_delta_range[0], maxval=spec.mass_delta_range[1]
-        )
-        kp_scale = jax.random.uniform(
-            r_kp, (), minval=spec.kp_scale_range[0], maxval=spec.kp_scale_range[1]
-        )
-        kd_scale = jax.random.uniform(
-            r_kd, (), minval=spec.kd_scale_range[0], maxval=spec.kd_scale_range[1]
-        )
-
-        # Update BOTH floor and priority=1 foot geoms so friction DR physically applies.
-        geom_friction = sys.geom_friction.at[friction_geom_ids, 0].set(mu)
-        new_base_mass = jp.maximum(2.0, sys.body_mass[idx_map.base_body_id] + mass_delta)
-        body_mass = sys.body_mass.at[idx_map.base_body_id].set(new_base_mass)
-
-        gainprm = sys.actuator_gainprm.at[act_ids, 0].multiply(kp_scale)
-        biasprm = sys.actuator_biasprm.at[act_ids, 1].multiply(kp_scale)
-        biasprm = biasprm.at[act_ids, 2].multiply(kd_scale)
-        return geom_friction, body_mass, gainprm, biasprm, mu
-
     def randomization_fn(
         model: mjx.Model,
         rng: jax.Array,
     ) -> tuple[mjx.Model, mjx.Model]:
-        geom_friction, body_mass, gainprm, biasprm, _ = jax.vmap(rand_env)(rng)
+        def rand_env(
+            key: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+            r_fric, r_mass, r_kp, r_kd = jax.random.split(key, 4)
+            mu = jax.random.uniform(
+                r_fric, (), minval=spec.friction_range[0], maxval=spec.friction_range[1]
+            )
+            mass_delta = jax.random.uniform(
+                r_mass, (), minval=spec.mass_delta_range[0], maxval=spec.mass_delta_range[1]
+            )
+            kp_scale = jax.random.uniform(
+                r_kp, (), minval=spec.kp_scale_range[0], maxval=spec.kp_scale_range[1]
+            )
+            kd_scale = jax.random.uniform(
+                r_kd, (), minval=spec.kd_scale_range[0], maxval=spec.kd_scale_range[1]
+            )
+
+            # Update BOTH floor and priority=1 foot geoms so friction DR physically applies.
+            geom_friction = model.geom_friction.at[friction_geom_ids, 0].set(mu)
+            old_mass = model.body_mass[idx_map.base_body_id]
+            new_mass = jp.maximum(2.0, old_mass + mass_delta)
+            mass_ratio = new_mass / old_mass
+            body_mass = model.body_mass.at[idx_map.base_body_id].set(new_mass)
+            body_inertia = model.body_inertia.at[idx_map.base_body_id].multiply(mass_ratio)
+
+            gainprm = model.actuator_gainprm.at[act_ids, 0].multiply(kp_scale)
+            biasprm = model.actuator_biasprm.at[act_ids, 1].multiply(kp_scale)
+            biasprm = biasprm.at[act_ids, 2].multiply(kd_scale)
+            return geom_friction, body_mass, body_inertia, gainprm, biasprm
+
+        geom_friction, body_mass, body_inertia, gainprm, biasprm = jax.vmap(rand_env)(rng)
         in_axes = jax.tree_util.tree_map(lambda _: None, model)
         in_axes = in_axes.tree_replace(
             {
                 "geom_friction": 0,
                 "body_mass": 0,
+                "body_inertia": 0,
                 "actuator_gainprm": 0,
                 "actuator_biasprm": 0,
             }
@@ -290,6 +309,7 @@ def make_domain_randomization_fn(
             {
                 "geom_friction": geom_friction,
                 "body_mass": body_mass,
+                "body_inertia": body_inertia,
                 "actuator_gainprm": gainprm,
                 "actuator_biasprm": biasprm,
             }
@@ -317,7 +337,7 @@ def train_go2_ppo(
         activation=linen.tanh,
     )
     randomization_fn = (
-        make_domain_randomization_fn(env.sys, env.idx_map, cfg)
+        make_domain_randomization_fn(env.idx_map, cfg)
         if cfg.enable_domain_randomization
         else None
     )

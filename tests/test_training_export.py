@@ -78,7 +78,8 @@ def test_normalizer_zero_std_clamping_and_unwrapped_params() -> None:
     norm_state, wrapped = _make_fake_brax_params(double_head=False)
     norm_dict = {"mean": norm_state.mean, "std": np.zeros(OBS_DIM, dtype=np.float32)}
     _, std, layers = extract_brax_ppo_weights(norm_dict, wrapped["params"])
-    assert np.all(std >= 1e-6)
+    # Exact zero std matches Brax running_statistics.normalize (replaced with 1.0).
+    assert np.all(std == 1.0)
     assert np.all(np.isfinite(std))
     assert len(layers) == 3
 
