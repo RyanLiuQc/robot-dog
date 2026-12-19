@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "onnx>=1.16.0",
     "pytest>=8.0.0",
     "ruff>=0.6.0",
 ]
