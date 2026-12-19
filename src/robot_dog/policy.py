@@ -72,15 +72,22 @@ class OnnxPolicy:
                 f"and {len(outputs)} outputs"
             )
 
+        if inputs[0].type != "tensor(float)" or outputs[0].type != "tensor(float)":
+            raise ValueError(
+                f"Expected float32 ONNX tensors, got input={inputs[0].type!r}, "
+                f"output={outputs[0].type!r}"
+            )
         in_shape = inputs[0].shape
         out_shape = outputs[0].shape
-        if len(in_shape) != 2 or in_shape[1] != OBS_DIM:
+        valid_in_batch = in_shape[0] in (1, None) or isinstance(in_shape[0], str)
+        valid_out_batch = out_shape[0] in (1, None) or isinstance(out_shape[0], str)
+        if len(in_shape) != 2 or not valid_in_batch or in_shape[1] != OBS_DIM:
             raise ValueError(
-                f"Expected input shape [batch, {OBS_DIM}], got {in_shape!r}"
+                f"Expected input shape [1|dynamic, {OBS_DIM}], got {in_shape!r}"
             )
-        if len(out_shape) != 2 or out_shape[1] != ACTION_DIM:
+        if len(out_shape) != 2 or not valid_out_batch or out_shape[1] != ACTION_DIM:
             raise ValueError(
-                f"Expected output shape [batch, {ACTION_DIM}], got {out_shape!r}"
+                f"Expected output shape [1|dynamic, {ACTION_DIM}], got {out_shape!r}"
             )
 
         self._input_name = inputs[0].name
@@ -222,7 +229,8 @@ def export_mlp_to_onnx(
         initializer=initializers,
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
-    model.ir_version = 9
+    if opset <= 20:
+        model.ir_version = 9
     onnx.checker.check_model(model)
 
     out_path = Path(path)

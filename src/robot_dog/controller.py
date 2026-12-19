@@ -72,6 +72,10 @@ class ControllerConfig:
                 raise ValueError(f"{name} must be >= 0, got {val!r}")
             if not allow_zero and val <= 0.0:
                 raise ValueError(f"{name} must be > 0, got {val!r}")
+        if self.max_tilt_rad > math.pi:
+            raise ValueError(f"max_tilt_rad must be in (0, pi], got {self.max_tilt_rad!r}")
+        if self.ema_alpha > 1.0:
+            raise ValueError(f"ema_alpha must be in (0, 1], got {self.ema_alpha!r}")
         if (
             isinstance(self.policy_decimation, bool)
             or not isinstance(self.policy_decimation, int)
@@ -130,6 +134,7 @@ class OnboardController:
         self._last_sensor_seq: int | None = None
         self._last_sensor_time: float | None = None
         self._sensor_timed_out = False
+        self._force_policy_tick = True
 
         self._motor_seq = 0
         self._control_ticks = 0
@@ -150,8 +155,9 @@ class OnboardController:
             self._sensor_sub = ZmqSubscriber(
                 ep.sensor_addr, bind=False, conflate=True, context=self._ctx
             )
+            # conflate=False so a momentary emergency_stop=True cannot be overwritten.
             self._vel_sub = ZmqSubscriber(
-                ep.operator_addr, bind=False, conflate=True, context=self._ctx
+                ep.operator_addr, bind=False, conflate=False, context=self._ctx
             )
         except Exception:
             self.close()
@@ -177,31 +183,71 @@ class OnboardController:
     def dropped_velocity_packets(self) -> int:
         return self._dropped_velocity_packets
 
-    def _poll_velocity_command(self, now: float) -> None:
+    @property
+    def emergency_stop_latched(self) -> bool:
+        return self._emergency_stop
+
+    def clear_emergency_stop(self) -> None:
+        """Explicitly clear a latched emergency stop and force fresh policy state."""
+        self._emergency_stop = False
+        self._reset_policy_state()
+
+    def _reset_policy_state(self) -> None:
+        self.estimator.reset()
+        self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+        self._target_pos = DEFAULT_JOINT_ANGLES
+        self._force_policy_tick = True
+
+    def _validate_clock(self, now: float | None) -> float:
+        if now is None:
+            return time.monotonic()
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+            raise ValueError(f"now must be a finite float or None, got {now!r}")
+        return float(now)
+
+    def _check_sensor_timeout(self, clock: float) -> MotorCommand | None:
+        if (
+            self._last_sensor_time is not None
+            and not self._sensor_timed_out
+            and (clock - self._last_sensor_time) > self.config.sensor_timeout_s
+        ):
+            self._sensor_timed_out = True
+            self._reset_policy_state()
+            self._record_safety_state(False)
+            return self._publish_motor_command(now=clock, enable=False)
+        return None
+
+    def _poll_velocity_command(self, now: float, *, max_drain: int = 64) -> None:
         if self._vel_sub is None:
             raise RuntimeError("OnboardController is closed")
-        raw = self._vel_sub.recv_bytes(timeout_ms=0)
-        if raw is not None:
+        for _ in range(max_drain):
+            raw = self._vel_sub.recv_bytes(timeout_ms=0)
+            if raw is None:
+                break
             try:
                 cmd = VelocityCommand.from_bytes(raw)
             except ValueError:
                 self._dropped_velocity_packets += 1
-            else:
-                vel_stale = (
-                    self._last_vel_time is None
-                    or (now - self._last_vel_time) > self.config.operator_timeout_s
-                )
-                if (
-                    self._last_vel_seq is not None
-                    and not vel_stale
-                    and cmd.seq <= self._last_vel_seq
-                ):
-                    self._dropped_velocity_packets += 1
-                else:
-                    self._cmd_vel = (cmd.vx, cmd.vy, cmd.yaw_rate)
-                    self._emergency_stop = cmd.emergency_stop
-                    self._last_vel_seq = cmd.seq
-                    self._last_vel_time = now
+                continue
+
+            vel_stale = (
+                self._last_vel_time is None
+                or (now - self._last_vel_time) > self.config.operator_timeout_s
+            )
+            if (
+                self._last_vel_seq is not None
+                and not vel_stale
+                and cmd.seq <= self._last_vel_seq
+            ):
+                self._dropped_velocity_packets += 1
+                continue
+
+            # Latch emergency_stop: only clear_emergency_stop() may re-arm.
+            if cmd.emergency_stop:
+                self._emergency_stop = True
+            self._cmd_vel = (cmd.vx, cmd.vy, cmd.yaw_rate)
+            self._last_vel_seq = cmd.seq
+            self._last_vel_time = now
 
         if (
             self._last_vel_time is not None
@@ -234,19 +280,33 @@ class OnboardController:
     def process_sensor(self, sensor: SensorState, now: float | None = None) -> MotorCommand:
         """Process one ``SensorState`` sample: 500 Hz estimator, 50 Hz policy, safety check."""
         t0 = time.perf_counter()
-        clock = time.monotonic() if now is None else float(now)
+        clock = self._validate_clock(now)
 
         self._poll_velocity_command(clock)
         estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
 
         safe = (not self._emergency_stop) and (not estimate.is_fallen)
+        recovering = (not self._was_safe) and safe
         self._record_safety_state(safe)
 
-        if safe and (self._control_ticks % self.config.policy_decimation == 0):
+        if recovering:
+            # Avoid re-enabling motors with pre-fault stale targets/action/EMA state.
+            self.estimator.reset()
+            self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+            self._target_pos = DEFAULT_JOINT_ANGLES
+            self._force_policy_tick = True
+            estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
+
+        run_policy = safe and (
+            self._force_policy_tick
+            or (self._control_ticks % self.config.policy_decimation == 0)
+        )
+        if run_policy:
             action = self.policy.infer(estimate.obs)
             self._last_action = action
             self._target_pos = action_to_target_pos(action)
             self._policy_ticks += 1
+            self._force_policy_tick = False
 
         cmd = self._publish_motor_command(now=clock, enable=safe)
         self._last_sensor_seq = sensor.seq
@@ -264,24 +324,16 @@ class OnboardController:
             raise RuntimeError("OnboardController is closed")
 
         raw = self._sensor_sub.recv_bytes(timeout_ms=timeout_ms)
-        clock = time.monotonic() if now is None else float(now)
+        clock = self._validate_clock(now)
 
         if raw is None:
-            if (
-                self._last_sensor_time is not None
-                and not self._sensor_timed_out
-                and (clock - self._last_sensor_time) > self.config.sensor_timeout_s
-            ):
-                self._sensor_timed_out = True
-                self._record_safety_state(False)
-                return self._publish_motor_command(now=clock, enable=False)
-            return None
+            return self._check_sensor_timeout(clock)
 
         try:
             sensor = SensorState.from_bytes(raw)
         except ValueError:
             self._dropped_sensor_packets += 1
-            return None
+            return self._check_sensor_timeout(clock)
 
         if (
             self._last_sensor_seq is not None
@@ -289,7 +341,7 @@ class OnboardController:
             and sensor.seq <= self._last_sensor_seq
         ):
             self._dropped_sensor_packets += 1
-            return None
+            return self._check_sensor_timeout(clock)
 
         return self.process_sensor(sensor, now=clock)
 
@@ -335,15 +387,20 @@ class OnboardController:
         return self.build_metrics()
 
     def close(self) -> None:
-        for sock in (self._motor_pub, self._sensor_sub, self._vel_sub):
-            if sock is not None:
-                sock.close()
-        self._motor_pub = None
-        self._sensor_sub = None
-        self._vel_sub = None
-        if self._ctx is not None:
-            self._ctx.term()
-            self._ctx = None
+        try:
+            for sock in (self._motor_pub, self._sensor_sub, self._vel_sub):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        finally:
+            self._motor_pub = None
+            self._sensor_sub = None
+            self._vel_sub = None
+            if self._ctx is not None:
+                self._ctx.term()
+                self._ctx = None
 
     def __enter__(self) -> OnboardController:
         return self

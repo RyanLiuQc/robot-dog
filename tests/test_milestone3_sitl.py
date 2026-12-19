@@ -106,23 +106,47 @@ def test_controller_decimation_tilt_estop_and_stale_operator(tmp_path: Path) -> 
         assert ctrl.safety_cutoffs == 1
         t += CONTROL_DT
 
-        # Upright again clears tilt cutoff; emergency stop disables again.
-        recovered = ctrl.process_sensor(_sensor(31), now=t)
+        # Upright hysteresis: must hold upright for recovery_hold_ticks (10) before re-arming.
+        for i in range(9):
+            still_fallen = ctrl.process_sensor(_sensor(31 + i), now=t)
+            assert still_fallen.enable is False
+            t += CONTROL_DT
+        recovered = ctrl.process_sensor(_sensor(40), now=t)
         assert recovered.enable is True
+        # Recovery forces an immediate policy inference even if tick % decimation != 0.
+        assert ctrl.policy_ticks == 4
         t += CONTROL_DT
 
+        # Momentary emergency_stop=True latches even if a normal packet follows in the queue.
         vel_pub.send(
             VelocityCommand(seq=1, timestamp=t, vx=0.5, vy=0.0, yaw_rate=0.0, emergency_stop=True)
         )
+        vel_pub.send(
+            VelocityCommand(seq=2, timestamp=t, vx=0.5, vy=0.0, yaw_rate=0.0, emergency_stop=False)
+        )
         time.sleep(0.03)
-        estop_cmd = ctrl.process_sensor(_sensor(32), now=t)
+        estop_cmd = ctrl.process_sensor(_sensor(41), now=t)
         assert estop_cmd.enable is False
+        assert ctrl.emergency_stop_latched is True
         assert ctrl.safety_cutoffs == 2
 
         # Advancing past operator_timeout_s zeros velocity while keeping e-stop latched.
         t += 1.0
-        still_stopped = ctrl.process_sensor(_sensor(33), now=t)
+        still_stopped = ctrl.process_sensor(_sensor(42), now=t)
         assert still_stopped.enable is False
+
+        # Replayed/restarted emergency_stop=False cannot clear latched e-stop.
+        vel_pub.send(
+            VelocityCommand(seq=0, timestamp=t, vx=0.0, vy=0.0, yaw_rate=0.0, emergency_stop=False)
+        )
+        time.sleep(0.03)
+        assert ctrl.process_sensor(_sensor(43), now=t).enable is False
+
+        # Explicit clear_emergency_stop() re-arms and forces fresh policy tick.
+        ctrl.clear_emergency_stop()
+        rearmed = ctrl.process_sensor(_sensor(44), now=t)
+        assert rearmed.enable is True
+        assert ctrl.policy_ticks == 5
 
 
 def test_controller_survives_malformed_packets(tmp_path: Path) -> None:
@@ -148,6 +172,13 @@ def test_controller_survives_malformed_packets(tmp_path: Path) -> None:
 
             assert ctrl.dropped_sensor_packets >= 1
             assert ctrl.dropped_velocity_packets >= 1
+
+            # Malformed flood past sensor_timeout_s must still trip sensor timeout limp-mode.
+            sensor_pub.send(b"{still corrupt")
+            time.sleep(0.03)
+            timeout_cmd = ctrl.step_once(timeout_ms=20, now=1.0)
+            assert timeout_cmd is not None
+            assert timeout_cmd.enable is False
     finally:
         sensor_pub.close(linger=0)
         vel_pub.close(linger=0)
@@ -237,13 +268,14 @@ def test_two_process_sitl_stand_kill_watchdog_and_restart(tmp_path: Path) -> Non
     finally:
         stop1.set()
         stop2.set()
+        if p2 is not None:
+            p2.join(timeout=2.0)
         for proc in (p1, p2):
             if proc is not None and proc.is_alive():
                 proc.terminate()
                 proc.join(timeout=1.0)
 
-    if not q2.empty():
-        m2 = q2.get(timeout=2.0)
-        assert m2.control_ticks >= 1
-        assert m2.policy_ticks >= 1
-    assert not q1.empty() or p1.exitcode is not None
+    assert p1.exitcode is not None
+    m2 = q2.get(timeout=2.0)
+    assert m2.control_ticks >= 1
+    assert m2.policy_ticks >= 1

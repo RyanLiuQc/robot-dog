@@ -32,8 +32,8 @@ def quat_to_projected_gravity(quat: tuple[float, float, float, float]) -> np.nda
     if q.shape != (4,) or not np.all(np.isfinite(q)):
         raise ValueError(f"quat must be 4 finite floats, got {quat!r}")
     norm = float(np.linalg.norm(q))
-    if norm <= 0.0:
-        raise ValueError("quat must have non-zero norm")
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise ValueError("quat must have finite non-zero norm")
     w, x, y, z = q / norm
     gx = 2.0 * (w * y - x * z)
     gy = -2.0 * (y * z + w * x)
@@ -47,8 +47,8 @@ def tilt_from_projected_gravity(proj_g: np.ndarray) -> float:
     if arr.shape != (3,) or not np.all(np.isfinite(arr)):
         raise ValueError(f"proj_g must be shape (3,) finite, got {proj_g!r}")
     norm = float(np.linalg.norm(arr))
-    if norm <= 0.0:
-        raise ValueError("proj_g must have non-zero norm")
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise ValueError("proj_g must have finite non-zero norm")
     cos_theta = float(np.clip(-arr[2] / norm, -1.0, 1.0))
     return float(math.acos(cos_theta))
 
@@ -83,6 +83,8 @@ class StateEstimator:
         *,
         ema_alpha: float = 1.0,
         max_tilt_rad: float = MAX_TILT_RAD,
+        recovery_tilt_ratio: float = 0.8,
+        recovery_hold_ticks: int = 10,
     ) -> None:
         if (
             isinstance(ema_alpha, bool)
@@ -98,9 +100,30 @@ class StateEstimator:
             or not (0.0 < float(max_tilt_rad) <= math.pi)
         ):
             raise ValueError(f"max_tilt_rad must be in (0, pi], got {max_tilt_rad!r}")
+        if (
+            isinstance(recovery_tilt_ratio, bool)
+            or not isinstance(recovery_tilt_ratio, (int, float))
+            or not math.isfinite(recovery_tilt_ratio)
+            or not (0.0 < float(recovery_tilt_ratio) < 1.0)
+        ):
+            raise ValueError(
+                f"recovery_tilt_ratio must be in (0, 1), got {recovery_tilt_ratio!r}"
+            )
+        if (
+            isinstance(recovery_hold_ticks, bool)
+            or not isinstance(recovery_hold_ticks, int)
+            or recovery_hold_ticks < 1
+        ):
+            raise ValueError(
+                f"recovery_hold_ticks must be an int >= 1, got {recovery_hold_ticks!r}"
+            )
 
         self._ema_alpha = float(ema_alpha)
         self._max_tilt_rad = float(max_tilt_rad)
+        self._recovery_tilt_rad = self._max_tilt_rad * float(recovery_tilt_ratio)
+        self._recovery_hold_ticks = recovery_hold_ticks
+        self._is_fallen = False
+        self._upright_streak = 0
         self._filtered_gyro: np.ndarray | None = None
         self._filtered_joint_vel: np.ndarray | None = None
 
@@ -115,6 +138,8 @@ class StateEstimator:
     def reset(self) -> None:
         self._filtered_gyro = None
         self._filtered_joint_vel = None
+        self._is_fallen = False
+        self._upright_streak = 0
 
     def update(
         self,
@@ -132,11 +157,19 @@ class StateEstimator:
 
         proj_g = quat_to_projected_gravity(sensor.imu_quat)
         tilt_rad = tilt_from_projected_gravity(proj_g)
-        is_fallen = tilt_rad > self._max_tilt_rad
 
         raw_gyro = np.asarray(sensor.imu_gyro, dtype=np.float64)
         raw_q = np.asarray(sensor.joint_pos, dtype=np.float64)
         raw_dq = np.asarray(sensor.joint_vel, dtype=np.float64)
+        if not (
+            raw_gyro.shape == (3,)
+            and raw_q.shape == (NUM_JOINTS,)
+            and raw_dq.shape == (NUM_JOINTS,)
+            and np.all(np.isfinite(raw_gyro))
+            and np.all(np.isfinite(raw_q))
+            and np.all(np.isfinite(raw_dq))
+        ):
+            raise ValueError("Sensor arrays must have expected shapes and finite values")
 
         if self._filtered_gyro is None or self._ema_alpha == 1.0:
             gyro = raw_gyro.copy()
@@ -145,9 +178,6 @@ class StateEstimator:
             a = self._ema_alpha
             gyro = a * raw_gyro + (1.0 - a) * self._filtered_gyro
             joint_vel = a * raw_dq + (1.0 - a) * self._filtered_joint_vel
-
-        self._filtered_gyro = gyro.copy()
-        self._filtered_joint_vel = joint_vel.copy()
 
         q_rel = raw_q - _DEFAULT_Q
         obs = np.empty(OBS_DIM, dtype=np.float32)
@@ -160,12 +190,28 @@ class StateEstimator:
         if not np.all(np.isfinite(obs)):
             raise ValueError("Constructed observation contains non-finite values")
 
+        # Commit filter and fall-hysteresis state only after all validation succeeds.
+        self._filtered_gyro = gyro.copy()
+        self._filtered_joint_vel = joint_vel.copy()
+        if not self._is_fallen:
+            if tilt_rad > self._max_tilt_rad:
+                self._is_fallen = True
+                self._upright_streak = 0
+        else:
+            if tilt_rad < self._recovery_tilt_rad:
+                self._upright_streak += 1
+                if self._upright_streak >= self._recovery_hold_ticks:
+                    self._is_fallen = False
+                    self._upright_streak = 0
+            else:
+                self._upright_streak = 0
+
         return StateEstimate(
             projected_gravity=proj_g,
             gyro=gyro,
             joint_pos=raw_q.copy(),
             joint_vel=joint_vel,
             tilt_rad=tilt_rad,
-            is_fallen=is_fallen,
+            is_fallen=self._is_fallen,
             obs=obs,
         )

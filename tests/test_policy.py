@@ -97,6 +97,34 @@ def test_policy_rejects_wrong_dim_onnx(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="input shape"):
         OnnxPolicy(bad_path)
 
+    # Reject static batch != 1.
+    bad_batch = tmp_path / "bad_batch.onnx"
+    g_batch = helper.make_graph(
+        nodes=[helper.make_node("Identity", ["obs"], ["action"])],
+        name="bad_batch",
+        inputs=[helper.make_tensor_value_info("obs", TensorProto.FLOAT, [4, OBS_DIM])],
+        outputs=[helper.make_tensor_value_info("action", TensorProto.FLOAT, [4, OBS_DIM])],
+    )
+    m_batch = helper.make_model(g_batch, opset_imports=[helper.make_opsetid("", 17)])
+    m_batch.ir_version = 9
+    onnx.save(m_batch, str(bad_batch))
+    with pytest.raises(ValueError, match="input shape"):
+        OnnxPolicy(bad_batch)
+
+    # Reject non-float32 tensor type.
+    bad_dtype = tmp_path / "bad_dtype.onnx"
+    g_dtype = helper.make_graph(
+        nodes=[helper.make_node("Identity", ["obs"], ["action"])],
+        name="bad_dtype",
+        inputs=[helper.make_tensor_value_info("obs", TensorProto.DOUBLE, [1, OBS_DIM])],
+        outputs=[helper.make_tensor_value_info("action", TensorProto.DOUBLE, [1, OBS_DIM])],
+    )
+    m_dtype = helper.make_model(g_dtype, opset_imports=[helper.make_opsetid("", 17)])
+    m_dtype.ir_version = 9
+    onnx.save(m_dtype, str(bad_dtype))
+    with pytest.raises(ValueError, match="float32"):
+        OnnxPolicy(bad_dtype)
+
 
 def test_policy_does_not_import_mujoco_or_onnx_at_runtime() -> None:
     code = (

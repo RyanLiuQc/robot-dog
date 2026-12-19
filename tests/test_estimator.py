@@ -89,11 +89,16 @@ def test_observation_packing_order_dtype_and_tilt() -> None:
     assert out.tilt_rad == pytest.approx(0.0, abs=1e-9)
     assert out.is_fallen is False
 
-    # 90° roll exceeds 1.05 rad (~60°).
+    # 90° roll exceeds 1.05 rad (~60°) and triggers hysteresis latch.
     s = math.sqrt(0.5)
     fallen = est.update(_sensor(quat=(s, s, 0.0, 0.0)), cmd, last_action)
     assert fallen.tilt_rad == pytest.approx(math.pi / 2.0, abs=1e-9)
     assert fallen.is_fallen is True
+
+    # Invalid velocity_cmd must not poison EMA or hysteresis state.
+    with pytest.raises(ValueError, match="velocity_cmd"):
+        est.update(_sensor(), (float("nan"), 0.0, 0.0), last_action)
+    assert est.update(_sensor(quat=(1.0, 0.0, 0.0, 0.0)), cmd, last_action).is_fallen is True
 
 
 def test_ema_smoothing_and_reset() -> None:

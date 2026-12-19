@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import queue
 import socket
 import tempfile
 import time
@@ -60,12 +61,23 @@ def main() -> None:
         config = PlantConfig(
             endpoints=endpoints,
             terrain="flat",
-            realtime=True,
+            realtime=False,
             headless=True,
         )
         try:
             with PlantServer(config) as plant:
-                time.sleep(0.1)  # Settle ZeroMQ slow-joiner across spawned processes.
+                # Wait until spawned ONNX controller completes startup and connects.
+                deadline = time.monotonic() + 10.0
+                synced = False
+                while time.monotonic() < deadline:
+                    plant.step_once()
+                    if plant.watchdog.check(time.monotonic()):
+                        synced = True
+                        break
+                    time.sleep(0.005)
+                if not synced:
+                    raise SystemExit("Benchmark FAILED: controller did not connect within 10s")
+                trips_before_active = plant.watchdog.trip_count
 
                 next_deadline = time.monotonic()
                 for _ in range(active_ticks):
@@ -76,6 +88,8 @@ def main() -> None:
                         time.sleep(remaining)
                     elif remaining < -0.05:
                         next_deadline = time.monotonic()
+
+                trips_during_active = plant.watchdog.trip_count - trips_before_active
 
                 # Request clean metrics snapshot before simulating crash via stall.
                 stop_event.set()
@@ -101,7 +115,10 @@ def main() -> None:
                 ctrl_proc.terminate()
                 ctrl_proc.join(timeout=1.0)
 
-    c_metrics = ctrl_queue.get(timeout=2.0) if not ctrl_queue.empty() else None
+    try:
+        c_metrics: ControllerMetrics | None = ctrl_queue.get(timeout=2.0)
+    except queue.Empty:
+        c_metrics = None
     cutoff_str = (
         "n/a"
         if p_metrics.last_watchdog_cutoff_ms is None
@@ -123,9 +140,16 @@ def main() -> None:
     else:
         print("Controller metrics        : n/a")
     print(f"Torque saturation         : {p_metrics.torque_saturation_rate * 100:.2f}%")
-    print(f"Watchdog trips / cutoff   : {p_metrics.watchdog_trips} / {cutoff_str}")
+    print(f"Watchdog trips (act/tot)  : {trips_during_active} / {p_metrics.watchdog_trips}")
+    print(f"Watchdog cutoff           : {cutoff_str}")
 
-    if p_metrics.watchdog_trips < 1:
+    if ctrl_proc.exitcode != 0:
+        raise SystemExit(f"Benchmark FAILED: controller exitcode={ctrl_proc.exitcode}")
+    if trips_during_active != 0:
+        raise SystemExit(
+            f"Benchmark FAILED: {trips_during_active} spurious watchdog trips while active"
+        )
+    if p_metrics.watchdog_trips <= trips_before_active:
         raise SystemExit("Benchmark FAILED: watchdog did not trip after controller stopped")
     if c_metrics is None or c_metrics.policy_ticks < 10:
         raise SystemExit("Benchmark FAILED: insufficient ONNX policy ticks executed")
