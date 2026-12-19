@@ -16,6 +16,7 @@ GO2_DIR: Path = ASSETS_DIR / "unitree_go2"
 GO2_MODEL_XML: Path = GO2_DIR / "go2.xml"
 GO2_SCENE_XML: Path = GO2_DIR / "scene.xml"
 GO2_ROUGH_SCENE_XML: Path = GO2_DIR / "scene_rough.xml"
+GO2_MJX_SCENE_XML: Path = GO2_DIR / "scene_mjx.xml"
 MODELS_DIR: Path = REPO_ROOT / "models"
 
 # Control & simulation rates (matching blueprint.md)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -22,6 +22,7 @@ from robot_dog.config import ACTION_CLIP, ACTION_DIM, ACTION_SCALE, DEFAULT_JOIN
 
 _DEFAULT_Q = np.asarray(DEFAULT_JOINT_ANGLES, dtype=np.float64)
 ActivationKind = Literal["tanh", "relu", "elu"]
+OutputActivationKind = Literal["none", "tanh"]
 
 
 @dataclass(frozen=True)
@@ -92,8 +93,13 @@ class OnnxPolicy:
 
         self._input_name = inputs[0].name
         self._output_name = outputs[0].name
+        self._metadata = dict(self._session.get_modelmeta().custom_metadata_map)
         self._total_inferences = 0
         self._latencies_ms: deque[float] = deque(maxlen=30_000)
+
+    @property
+    def metadata(self) -> dict[str, str]:
+        return dict(self._metadata)
 
     @property
     def model_path(self) -> Path:
@@ -149,17 +155,33 @@ def export_mlp_to_onnx(
     obs_mean: np.ndarray | None = None,
     obs_std: np.ndarray | None = None,
     activation: ActivationKind = "tanh",
+    output_activation: OutputActivationKind = "none",
+    output_scale: float = 1.0,
+    metadata: Mapping[str, str] | None = None,
     opset: int = 17,
 ) -> Path:
     """Export a feedforward MLP ``[(weight, bias), ...]`` with ``y = x @ W + b`` to ONNX.
 
-    Optionally fuses observation normalization ``(obs - obs_mean) / obs_std``
-    directly into the exported graph so deployment needs no external stats file.
+    Optionally fuses observation normalization ``(obs - obs_mean) / obs_std``,
+    a final squashing activation (e.g. ``"tanh"`` for Brax
+    ``NormalTanhDistribution``), and a scalar output multiplier directly into
+    the graph so deployment needs no external stats file.
     """
     if not layers:
         raise ValueError("layers must be non-empty")
     if activation not in ("tanh", "relu", "elu"):
         raise ValueError(f"Unsupported activation {activation!r} (expected tanh, relu, or elu)")
+    if output_activation not in ("none", "tanh"):
+        raise ValueError(
+            f"Unsupported output_activation {output_activation!r} (expected none or tanh)"
+        )
+    if (
+        isinstance(output_scale, bool)
+        or not isinstance(output_scale, (int, float))
+        or not math.isfinite(output_scale)
+        or output_scale <= 0.0
+    ):
+        raise ValueError(f"output_scale must be finite and > 0, got {output_scale!r}")
 
     # Lazy import so runtime OnnxPolicy never depends on the onnx package.
     import onnx
@@ -204,13 +226,23 @@ def export_mlp_to_onnx(
         initializers.append(numpy_helper.from_array(b, name=b_name))
 
         is_last = idx == len(layers) - 1
+        has_post = output_activation != "none" or not math.isclose(float(output_scale), 1.0)
         matmul_out = f"mm{idx}"
-        linear_out = "action" if is_last else f"lin{idx}"
+        linear_out = "action" if (is_last and not has_post) else f"lin{idx}"
         nodes.append(helper.make_node("MatMul", [current_name, w_name], [matmul_out]))
         nodes.append(helper.make_node("Add", [matmul_out, b_name], [linear_out]))
 
         if is_last:
             current_name = linear_out
+            if output_activation == "tanh":
+                sq_out = "action" if math.isclose(float(output_scale), 1.0) else "action_tanh"
+                nodes.append(helper.make_node("Tanh", [current_name], [sq_out]))
+                current_name = sq_out
+            if not math.isclose(float(output_scale), 1.0):
+                scale_arr = np.asarray(output_scale, dtype=np.float32)
+                initializers.append(numpy_helper.from_array(scale_arr, name="output_scale"))
+                nodes.append(helper.make_node("Mul", [current_name, "output_scale"], ["action"]))
+                current_name = "action"
         else:
             act_out = f"act{idx}"
             nodes.append(helper.make_node(act_op, [linear_out], [act_out]))
@@ -231,6 +263,11 @@ def export_mlp_to_onnx(
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
     if opset <= 20:
         model.ir_version = 9
+    if metadata:
+        for key in sorted(metadata.keys()):
+            entry = model.metadata_props.add()
+            entry.key = str(key)
+            entry.value = str(metadata[key])
     onnx.checker.check_model(model)
 
     out_path = Path(path)
