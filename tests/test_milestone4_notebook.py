@@ -49,7 +49,9 @@ def test_go2_mjx_env_syntax_and_contracts() -> None:
     assert "def sys(" not in source
     assert "self._mjx_model" not in source
     assert "mjx.forward(self.sys, data)" in source
-    assert "was_done = state.done > 0.5" in source
+    assert "was_reset = " in source
+    assert "**state.info" in source
+    assert "**state.metrics" in source
     assert "step_idx >= self.episode_length" not in source
     assert "body_inertia" in source
 

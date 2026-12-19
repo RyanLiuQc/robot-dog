@@ -19,8 +19,9 @@ import numpy as np
 
 def main() -> None:
     repo_dir = Path(os.environ.get("GO2_REPO_DIR", "/content/robot-dog"))
-    if repo_dir.is_dir() and str(repo_dir) not in sys.path:
-        sys.path.insert(0, str(repo_dir))
+    for p in (repo_dir / "src", repo_dir):
+        if p.is_dir() and str(p) not in sys.path:
+            sys.path.insert(0, str(p))
 
     from robot_dog.policy import OnnxPolicy
     from robot_dog.training_export import (

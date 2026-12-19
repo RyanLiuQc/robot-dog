@@ -140,14 +140,15 @@ class Go2LocomotionEnv(Env):
         return State(data, obs, jp.array(0.0), jp.array(0.0), metrics, info)
 
     def step(self, state: State, action: jax.Array) -> State:
-        # Brax AutoResetWrapper resets pipeline_state/obs without resetting info;
-        # clear per-episode info fields whenever the previous step terminated.
-        was_done = state.done > 0.5
-        prev_step = jp.where(was_done, jp.array(0, dtype=jp.int32), state.info["step"])
+        # Brax AutoResetWrapper clears state.done before calling step() and preserves info;
+        # EpisodeWrapper tracks episode progress in info["steps"] (resetting it to 0 on reset).
+        # Clear our per-episode info fields whenever a fresh episode begins.
+        was_reset = (state.done > 0.5) | (state.info.get("steps", jp.array(1)) == 0)
+        prev_step = jp.where(was_reset, jp.array(0, dtype=jp.int32), state.info["step"])
         prev_last_action = jp.where(
-            was_done, jp.zeros_like(state.info["last_action"]), state.info["last_action"]
+            was_reset, jp.zeros_like(state.info["last_action"]), state.info["last_action"]
         )
-        prev_cmd = jp.where(was_done, state.info["init_cmd"], state.info["cmd"])
+        prev_cmd = jp.where(was_reset, state.info["init_cmd"], state.info["cmd"])
 
         rng, rng_cmd, rng_push, rng_obs = jax.random.split(state.info["rng"], 4)
         step_idx = prev_step + 1
@@ -234,7 +235,9 @@ class Go2LocomotionEnv(Env):
             - 5.0 * fallen.astype(jp.float32)
         ) * self.spec.policy_dt
 
+        # Preserve wrapper-owned keys in state.info and state.metrics (Brax scan invariant).
         info = {
+            **state.info,
             "rng": rng,
             "cmd": cmd,
             "init_cmd": state.info["init_cmd"],
@@ -242,6 +245,7 @@ class Go2LocomotionEnv(Env):
             "step": step_idx,
         }
         metrics = {
+            **state.metrics,
             "tracking_lin": tracking_lin,
             "tracking_yaw": tracking_yaw,
             "lin_vel_err": jp.sqrt(lin_err_sq),
@@ -249,7 +253,14 @@ class Go2LocomotionEnv(Env):
             "torque_sq": torque_sq,
             "base_height": data.qpos[2],
         }
-        return State(data, obs, reward, done, metrics, info)
+        return state.replace(
+            pipeline_state=data,
+            obs=obs,
+            reward=reward,
+            done=done,
+            metrics=metrics,
+            info=info,
+        )
 
 
 def make_domain_randomization_fn(
