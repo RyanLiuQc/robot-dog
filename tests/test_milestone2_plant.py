@@ -224,3 +224,35 @@ def test_plant_survives_malformed_packets() -> None:
         motor_pub.close(linger=0)
         dist_pub.close(linger=0)
         ctx.term()
+
+
+def test_plant_rejects_replayed_motor_seq_while_active_but_allows_restart() -> None:
+    ep = _ephemeral_endpoints()
+    config = PlantConfig(endpoints=ep, realtime=False, headless=True)
+    with (
+        ZmqPublisher(ep.motor_addr, bind=True) as motor_pub,
+        PlantServer(config) as plant,
+    ):
+        time.sleep(0.05)
+
+        motor_pub.send(_stand_cmd(10, 0.0))
+        time.sleep(0.02)
+        plant.step_once(now=0.0)
+        assert plant.watchdog.check(0.0) is True
+
+        # Replay of seq=10 must be dropped and must NOT refresh the watchdog.
+        motor_pub.send(_stand_cmd(10, 0.04))
+        time.sleep(0.02)
+        plant.step_once(now=0.04)
+        assert plant.dropped_motor_packets >= 1
+
+        # Advancing past 0.05 s since seq=10 trips the watchdog despite the replay.
+        plant.step_once(now=0.06)
+        assert plant.watchdog.tripped is True
+
+        # After watchdog trip, a restarted controller starting at seq=0 is accepted.
+        motor_pub.send(_stand_cmd(0, 0.08))
+        time.sleep(0.02)
+        plant.step_once(now=0.08)
+        assert plant.watchdog.tripped is False
+        assert plant.watchdog.check(0.08) is True

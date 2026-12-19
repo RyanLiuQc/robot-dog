@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 import mujoco
@@ -57,10 +58,11 @@ class PlantConfig:
         if (
             isinstance(self.shove_duration_s, bool)
             or not math.isfinite(self.shove_duration_s)
-            or self.shove_duration_s <= 0.0
+            or self.shove_duration_s < CONTROL_DT
         ):
             raise ValueError(
-                f"shove_duration_s must be finite and > 0, got {self.shove_duration_s!r}"
+                f"shove_duration_s must be finite and >= {CONTROL_DT}, "
+                f"got {self.shove_duration_s!r}"
             )
 
 
@@ -120,20 +122,24 @@ class PlantServer:
         dof_adrs = []
         for jname in JOINT_NAMES:
             jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+            if jid < 0:
+                raise ValueError(f"Model missing expected joint {jname!r}")
             qpos_adrs.append(int(self.model.jnt_qposadr[jid]))
             dof_adrs.append(int(self.model.jnt_dofadr[jid]))
         self._qpos_adrs = np.asarray(qpos_adrs, dtype=np.intp)
         self._dof_adrs = np.asarray(dof_adrs, dtype=np.intp)
 
         self._last_motor_cmd: MotorCommand | None = None
+        self._last_motor_seq: int | None = None
         self._last_torques = np.zeros(NUM_JOINTS, dtype=np.float64)
         self._shove_force = np.zeros(3, dtype=np.float64)
         self._shove_ticks_remaining = 0
+        self._shove_active = False
         self._shove_ticks_duration = max(1, round(self.config.shove_duration_s / CONTROL_DT))
 
         self._tick_idx = 0
         self._telemetry_seq = 0
-        self._tick_durations_ms: list[float] = []
+        self._tick_durations_ms: deque[float] = deque(maxlen=60_000)
         self._dropped_motor_packets = 0
         self._dropped_disturbance_packets = 0
 
@@ -177,25 +183,28 @@ class PlantServer:
         return self._dropped_disturbance_packets
 
     def _drain_disturbances(self, *, max_drain: int = 64) -> None:
-        assert self._disturbance_sub is not None
+        if self._disturbance_sub is None:
+            raise RuntimeError("PlantServer is closed")
         for _ in range(max_drain):
             raw = self._disturbance_sub.recv_bytes(timeout_ms=0)
             if raw is None:
                 break
             try:
                 cmd = DisturbanceCommand.from_bytes(raw)
+                if cmd.friction_scale is not None:
+                    self.friction.set_scale(cmd.friction_scale)
             except ValueError:
                 self._dropped_disturbance_packets += 1
                 continue
-            if cmd.friction_scale is not None:
-                self.friction.set_scale(cmd.friction_scale)
             fx, fy, fz = cmd.shove_force
             if fx != 0.0 or fy != 0.0 or fz != 0.0:
                 self._shove_force[:] = (fx, fy, fz)
                 self._shove_ticks_remaining = self._shove_ticks_duration
+                self._shove_active = True
 
     def _poll_motor_command(self, now: float) -> None:
-        assert self._motor_sub is not None
+        if self._motor_sub is None:
+            raise RuntimeError("PlantServer is closed")
         raw = self._motor_sub.recv_bytes(timeout_ms=0)
         if raw is None:
             return
@@ -204,13 +213,23 @@ class PlantServer:
         except ValueError:
             self._dropped_motor_packets += 1
             return
+        # Reject duplicate/replayed commands while active, while still allowing
+        # a restarted controller (after watchdog trip) to begin from seq=0.
+        if (
+            self._last_motor_seq is not None
+            and not self.watchdog.tripped
+            and cmd.seq <= self._last_motor_seq
+        ):
+            self._dropped_motor_packets += 1
+            return
         self._last_motor_cmd = cmd
+        self._last_motor_seq = cmd.seq
         self.watchdog.feed(now)
 
     def step_once(self, now: float | None = None) -> tuple[SensorState, TelemetryFrame | None]:
         """Execute one 500 Hz Plant control tick (2x 1000 Hz physics substeps)."""
-        assert self._sensor_pub is not None
-        assert self._telemetry_pub is not None
+        if self._sensor_pub is None or self._telemetry_pub is None:
+            raise RuntimeError("PlantServer is closed")
 
         t_start = time.perf_counter()
         clock = time.monotonic() if now is None else float(now)
@@ -219,13 +238,12 @@ class PlantServer:
         self._poll_motor_command(clock)
         watchdog_ok = self.watchdog.check(clock)
 
-        if self._shove_ticks_remaining > 0:
+        shove_expired = False
+        if self._shove_active:
             self.data.xfrc_applied[self._base_body_id, :3] = self._shove_force
             self._shove_ticks_remaining -= 1
-            shove_expired = self._shove_ticks_remaining == 0
-        else:
-            self.data.xfrc_applied[self._base_body_id, :] = 0.0
-            shove_expired = False
+            if self._shove_ticks_remaining <= 0:
+                shove_expired = True
 
         for _ in range(PHYSICS_SUBSTEPS):
             q = self.data.qpos[self._qpos_adrs]
@@ -237,11 +255,13 @@ class PlantServer:
             self._last_torques = torques
             mujoco.mj_step(self.model, self.data)
 
+        # Sample sensors BEFORE clearing an expired shove so cfrc reflects the final tick.
+        pub_time = time.monotonic()
+        raw_sensor = self.sensors.read(self.data, seq=self._tick_idx, wall_time=pub_time)
         if shove_expired:
-            self.data.xfrc_applied[self._base_body_id, :] = 0.0
+            self.data.xfrc_applied[self._base_body_id, :3] = 0.0
+            self._shove_active = False
 
-        wall_time = time.time()
-        raw_sensor = self.sensors.read(self.data, seq=self._tick_idx, wall_time=wall_time)
         delayed_sensor = self.sensor_delay.push_and_pop(raw_sensor)
         self._sensor_pub.send(delayed_sensor)
 
@@ -250,7 +270,7 @@ class PlantServer:
             telemetry = TelemetryFrame(
                 seq=self._telemetry_seq,
                 sim_time=float(self.data.time),
-                wall_time=wall_time,
+                wall_time=time.time(),
                 base_height=float(self.data.qpos[2]),
                 base_linvel=(
                     float(self.data.qvel[0]),
@@ -274,10 +294,10 @@ class PlantServer:
 
     def build_metrics(self) -> PlantMetrics:
         """Compute summary timing, actuator, and watchdog metrics so far."""
-        ticks = len(self._tick_durations_ms)
-        if ticks == 0:
+        ticks = self._tick_idx
+        if not self._tick_durations_ms:
             return PlantMetrics(
-                ticks=0,
+                ticks=ticks,
                 sim_time_s=float(self.data.time),
                 mean_tick_ms=0.0,
                 p95_tick_ms=0.0,
@@ -317,9 +337,13 @@ class PlantServer:
             while max_ticks is None or self._tick_idx < max_ticks:
                 if viewer is not None and not viewer.is_running():  # type: ignore[attr-defined]
                     break
-                self.step_once()
-                if viewer is not None and self._tick_idx % VIEWER_SYNC_DECIMATION == 0:
-                    viewer.sync()  # type: ignore[attr-defined]
+                if viewer is not None:
+                    with viewer.lock():  # type: ignore[attr-defined]
+                        self.step_once()
+                    if self._tick_idx % VIEWER_SYNC_DECIMATION == 0 and viewer.is_running():  # type: ignore[attr-defined]
+                        viewer.sync()  # type: ignore[attr-defined]
+                else:
+                    self.step_once()
                 if self.config.realtime:
                     next_deadline += CONTROL_DT
                     remaining = next_deadline - time.monotonic()

@@ -116,3 +116,34 @@ def test_actuator_and_watchdog_validation() -> None:
         ActuatorBank(torque_limits=(20.0,) * 11)
     with pytest.raises(ValueError, match="finite and > 0"):
         ActuatorBank(torque_limits=(0.0,) * 12)
+
+
+def test_watchdog_fails_closed_on_backward_timestamps() -> None:
+    wd = Watchdog(timeout_s=0.05)
+    wd.feed(10.0)
+    assert wd.check(10.01) is True
+    assert wd.check(9.5) is False
+    assert wd.tripped is True
+    with pytest.raises(ValueError, match="backward"):
+        wd.feed(9.0)
+
+
+def test_actuator_handles_non_finite_state_and_strict_saturation() -> None:
+    bank = ActuatorBank()
+    exact_limit_cmd = _cmd(
+        kp=(0.0,) * NUM_JOINTS,
+        kd=(0.0,) * NUM_JOINTS,
+        torque_ff=TORQUE_LIMITS,
+    )
+    tau = bank.compute_torques(
+        np.zeros(NUM_JOINTS), np.zeros(NUM_JOINTS), exact_limit_cmd, watchdog_ok=True
+    )
+    assert np.allclose(tau, TORQUE_LIMITS)
+    assert bank.saturation_rate == pytest.approx(0.0)
+
+    q_nan = np.zeros(NUM_JOINTS)
+    q_nan[0] = float("nan")
+    assert np.array_equal(
+        bank.compute_torques(q_nan, np.zeros(NUM_JOINTS), exact_limit_cmd, watchdog_ok=True),
+        np.zeros(NUM_JOINTS),
+    )

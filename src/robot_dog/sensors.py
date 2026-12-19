@@ -113,7 +113,9 @@ class ProprioceptiveSensorSuite:
     def read(self, data: mujoco.MjData, *, seq: int, wall_time: float) -> SensorState:
         """Sample noisy proprioceptive readings from MuJoCo state."""
         model = self._model
-        # Ensure body accelerations (cacc) reflect current forces/constraints.
+        # Bring kinematics, velocities, and accelerations to exact consistency at data.time
+        # (mj_step leaves site_xmat/cvel/qacc at t while qpos/qvel/time advance to t + dt).
+        mujoco.mj_forward(model, data)
         mujoco.mj_rnePostConstraint(model, data)
 
         mujoco.mju_mat2Quat(self._quat_buf, data.site_xmat[self._imu_id])

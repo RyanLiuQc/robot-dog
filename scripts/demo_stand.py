@@ -9,13 +9,14 @@ from __future__ import annotations
 import argparse
 import multiprocessing
 import time
+from multiprocessing.synchronize import Event as MpEvent
 
 from robot_dog.config import DEFAULT_JOINT_ANGLES, NUM_JOINTS, ZmqEndpoints
 from robot_dog.plant import PlantConfig, PlantServer
 from robot_dog.protocol import MotorCommand, SensorState, ZmqPublisher, ZmqSubscriber
 
 
-def _standing_responder(endpoints: ZmqEndpoints, stop_event: multiprocessing.Event) -> None:
+def _standing_responder(endpoints: ZmqEndpoints, stop_event: MpEvent) -> None:
     kp = (40.0,) * NUM_JOINTS
     kd = (1.0,) * NUM_JOINTS
     ff = (0.0,) * NUM_JOINTS
@@ -70,6 +71,9 @@ def main() -> None:
     finally:
         stop_event.set()
         responder.join(timeout=2.0)
+        if responder.is_alive():
+            responder.terminate()
+            responder.join(timeout=1.0)
 
 
 if __name__ == "__main__":

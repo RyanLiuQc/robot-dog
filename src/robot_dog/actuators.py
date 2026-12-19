@@ -39,18 +39,30 @@ class Watchdog:
         return self._last_cutoff_latency_s
 
     def feed(self, now: float) -> None:
-        if isinstance(now, bool) or not math.isfinite(now):
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
             raise ValueError(f"now must be a finite float, got {now!r}")
-        self._last_cmd_time = float(now)
+        now_f = float(now)
+        if self._last_cmd_time is not None and now_f < self._last_cmd_time:
+            raise ValueError(
+                f"now ({now_f}) must not move backward past last command time "
+                f"({self._last_cmd_time})"
+            )
+        self._last_cmd_time = now_f
         self._tripped = False
 
     def check(self, now: float) -> bool:
         """Return ``True`` when commands are fresh, ``False`` when limp mode applies."""
-        if isinstance(now, bool) or not math.isfinite(now):
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
             raise ValueError(f"now must be a finite float, got {now!r}")
         if self._last_cmd_time is None:
             return False
         age = float(now) - self._last_cmd_time
+        if age < 0.0:
+            # Fail closed on backward/non-monotonic timestamps.
+            if not self._tripped:
+                self._tripped = True
+                self._trip_count += 1
+            return False
         if age > self._timeout_s:
             if not self._tripped:
                 self._tripped = True
@@ -128,6 +140,8 @@ class ActuatorBank:
         ff = np.asarray(cmd.torque_ff, dtype=np.float64)
 
         tau_raw = kp * (target - q_arr) - kd * dq_arr + ff
+        if not np.all(np.isfinite(tau_raw)):
+            return np.zeros(NUM_JOINTS, dtype=np.float64)
         self._total_joint_steps += NUM_JOINTS
-        self._saturated_joint_steps += int(np.count_nonzero(np.abs(tau_raw) >= self._torque_limits))
+        self._saturated_joint_steps += int(np.count_nonzero(np.abs(tau_raw) > self._torque_limits))
         return np.clip(tau_raw, -self._torque_limits, self._torque_limits)
