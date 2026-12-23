@@ -1,0 +1,199 @@
+"""Unified 3-process Unitree Go2 SITL launcher (Plant + Controller + optional Operator).
+
+Run live 3D viewer on macOS with:
+    .venv/bin/mjpython scripts/run_sitl.py
+
+Then open a second terminal for interactive keyboard control:
+    .venv/bin/python -m robot_dog.operator
+
+Or run an automated scripted showcase:
+    .venv/bin/mjpython scripts/run_sitl.py --scripted --terrain rough
+"""
+
+from __future__ import annotations
+
+import argparse
+import multiprocessing
+import tempfile
+import time
+from multiprocessing.synchronize import Event as MpEvent
+from pathlib import Path
+
+from robot_dog.config import (
+    DEFAULT_KD,
+    DEFAULT_KP,
+    MODELS_DIR,
+    ZmqEndpoints,
+)
+from robot_dog.controller import ControllerConfig, OnboardController
+from robot_dog.operator import ICE_FRICTION_SCALE, OperatorConfig, OperatorConsole
+from robot_dog.plant import PlantConfig, PlantServer
+from robot_dog.policy import OnnxPolicy, export_standing_onnx
+from robot_dog.training_spec import validate_onnx_metadata
+
+
+def _controller_process(
+    policy_path: str,
+    endpoints: ZmqEndpoints,
+    kp: float,
+    kd: float,
+    stop_event: MpEvent,
+) -> None:
+    cfg = ControllerConfig(
+        policy_path=Path(policy_path),
+        endpoints=endpoints,
+        kp=kp,
+        kd=kd,
+    )
+    with OnboardController(cfg) as ctrl:
+        ctrl.run(stop_event=stop_event)
+
+
+def _scripted_operator_process(
+    endpoints: ZmqEndpoints,
+    stop_event: MpEvent,
+) -> None:
+    """Cycle through stand -> forward -> shove -> ice -> normal -> stop."""
+    dt = 0.05  # 20 Hz
+    with OperatorConsole(OperatorConfig(endpoints=endpoints)) as ops:
+        tick = 0
+        next_deadline = time.monotonic()
+        while not stop_event.is_set():
+            phase = tick % 240  # 12 s repeating demo cycle
+            if phase == 20:
+                ops.set_velocity(0.4, 0.0, 0.0)
+            elif phase == 80:
+                ops.trigger_shove((0.0, 80.0, 0.0))
+            elif phase == 120:
+                ops.set_friction_scale(ICE_FRICTION_SCALE)
+            elif phase == 160:
+                ops.trigger_shove((0.0, -70.0, 0.0))
+            elif phase == 200:
+                ops.set_friction_scale(1.0)
+                ops.set_velocity(0.0, 0.0, 0.0)
+
+            ops.step_once()
+            tick += 1
+            next_deadline += dt
+            remaining = next_deadline - time.monotonic()
+            if remaining > 0.0:
+                time.sleep(remaining)
+            elif remaining < -0.25:
+                next_deadline = time.monotonic()
+
+
+def _resolve_policy(
+    policy_arg: Path | None,
+    force_standing: bool,
+    tmp_dir: Path,
+) -> tuple[Path, bool]:
+    default_trained = MODELS_DIR / "go2_policy_dr.onnx"
+    if force_standing:
+        return export_standing_onnx(tmp_dir / "standing_fallback.onnx"), True
+    if policy_arg is not None:
+        return policy_arg, False
+    if default_trained.is_file():
+        return default_trained, False
+    print(
+        f"[run_sitl] No trained policy at {default_trained}; "
+        "using generated standing-pose fallback ONNX."
+    )
+    return export_standing_onnx(tmp_dir / "standing_fallback.onnx"), True
+
+
+def _stop_child(proc: multiprocessing.Process | None) -> None:
+    if proc is None:
+        return
+    proc.join(timeout=2.0)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=1.0)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Launch Unitree Go2 multi-process SITL stack")
+    parser.add_argument("--policy", type=Path, default=None, help="Path to policy.onnx")
+    parser.add_argument("--standing", action="store_true", help="Force standing fallback policy")
+    parser.add_argument("--terrain", choices=("flat", "rough"), default="flat")
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument(
+        "--scripted", action="store_true", help="Run scripted Operator demo process"
+    )
+    parser.add_argument("--duration-s", type=float, default=None, help="Optional max runtime (s)")
+    parser.add_argument("--kp", type=float, default=None)
+    parser.add_argument("--kd", type=float, default=None)
+    parser.add_argument("--sensor-port", type=int, default=5555)
+    parser.add_argument("--motor-port", type=int, default=5556)
+    parser.add_argument("--operator-port", type=int, default=5557)
+    parser.add_argument("--telemetry-port", type=int, default=5558)
+    parser.add_argument("--disturbance-port", type=int, default=5559)
+    args = parser.parse_args()
+
+    endpoints = ZmqEndpoints.from_ports(
+        args.sensor_port,
+        args.motor_port,
+        args.operator_port,
+        args.telemetry_port,
+        args.disturbance_port,
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        policy_path, is_fallback = _resolve_policy(args.policy, args.standing, Path(tmp_dir))
+        meta_gains = validate_onnx_metadata(OnnxPolicy(policy_path).metadata)
+        default_kp = 40.0 if is_fallback else meta_gains.get("kp", DEFAULT_KP)
+        default_kd = 1.0 if is_fallback else meta_gains.get("kd", DEFAULT_KD)
+        kp = default_kp if args.kp is None else args.kp
+        kd = default_kd if args.kd is None else args.kd
+
+        print(f"[run_sitl] Policy: {policy_path} (kp={kp}, kd={kd})")
+        print(f"[run_sitl] Terrain: {args.terrain} | Headless: {args.headless}")
+        if not args.scripted:
+            print(
+                "[run_sitl] Interactive Operator command (open another terminal):\n"
+                f"  .venv/bin/python -m robot_dog.operator "
+                f"--operator-port {args.operator_port} "
+                f"--telemetry-port {args.telemetry_port} "
+                f"--disturbance-port {args.disturbance_port}"
+            )
+
+        stop_event = multiprocessing.Event()
+        ctrl_proc = multiprocessing.Process(
+            target=_controller_process,
+            args=(str(policy_path), endpoints, kp, kd, stop_event),
+            daemon=True,
+        )
+        ops_proc: multiprocessing.Process | None = None
+        if args.scripted:
+            ops_proc = multiprocessing.Process(
+                target=_scripted_operator_process,
+                args=(endpoints, stop_event),
+                daemon=True,
+            )
+
+        ctrl_proc.start()
+        if ops_proc is not None:
+            ops_proc.start()
+
+        max_ticks = None if args.duration_s is None else max(1, round(args.duration_s / 0.002))
+        plant_cfg = PlantConfig(
+            endpoints=endpoints,
+            terrain=args.terrain,
+            realtime=True,
+            headless=args.headless,
+        )
+        try:
+            with PlantServer(plant_cfg) as plant:
+                metrics = plant.run(max_ticks=max_ticks)
+            print(
+                f"[run_sitl] Finished {metrics.ticks} ticks ({metrics.sim_time_s:.2f} s sim) | "
+                f"mean={metrics.mean_tick_ms:.3f} ms p99={metrics.p99_tick_ms:.3f} ms | "
+                f"missed={metrics.missed_deadline_rate * 100:.2f}% | "
+                f"wd_trips={metrics.watchdog_trips}"
+            )
+        finally:
+            stop_event.set()
+            _stop_child(ops_proc)
+            _stop_child(ctrl_proc)
+
+
+if __name__ == "__main__":
+    main()
