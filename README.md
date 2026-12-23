@@ -66,7 +66,7 @@ Uses `models/go2_policy_dr.onnx` automatically if present (or falls back to a ge
 .venv/bin/python -m robot_dog.operator
 ```
 
-Operator hotkeys: `w/s` forward/back, `a/d` strafe, `q/e` yaw, `x` stop, `p` lateral shove, `i` toggle ice (`μ=0.16`), `space` latched e-stop.
+Operator hotkeys: `w/s` forward/back, `a/d` strafe, `q/e` yaw, `x`/`0` stop, `p` lateral shove, `i` toggle ice (`μ=0.16`), `space`/`!` latched e-stop.
 
 Or run the self-contained scripted showcase (stand → forward → shove → ice → shove → stop):
 
@@ -100,13 +100,13 @@ colab stop --session go2-train
 | :--- | :--- |
 | Plant 500 Hz compute (1000 Hz physics) | mean `0.472 ms` / P95 `0.715 ms` / P99 `0.937 ms` (`0.17%` missed > `2 ms`) |
 | Controller 500/50 Hz compute | mean `0.212 ms` / P99 `0.471 ms` (`0 / 0` dropped packets) |
-| ONNX `45→128→128→12` CPU inference (SITL / eval) | mean `0.049 ms` / P99 `0.253 ms` (`0.009 ms` / `0.023 ms` in headless loop) |
+| ONNX `45→128→128→12` CPU inference (SITL / eval) | mean `0.049 ms` / P99 `0.253 ms` (`0.013 ms` / `0.046 ms` in headless loop) |
 | Watchdog fail-safe cutoff (controller killed) | `51.86 ms` (`0` spurious active trips / `1` crash trip) |
 | Sensor sample → sub cross-process ZMQ (`delay_steps=0`) | P50 `0.255 ms` / P95 `0.450 ms` |
 
 ### Robustness Suite (`go2_policy_dr.onnx`, 10M steps DR on Colab T4, 5 seeds)
 
-*Note: this 10M-step DR checkpoint is a balancing/disturbance-hardened policy (survives down to `μ = 0.10` ice and `80 N` lateral shoves; CoT is reported as `n/a (static)` when mean speed `< 0.05 m/s`). Compare any future baseline or trotting checkpoint with `--compare PATH`.*
+*Note: this 10M-step DR checkpoint is a balancing/disturbance-hardened policy (survives down to `μ = 0.10` ice and `80 N` planar shoves; CoT is reported as `n/a (static)` when mean speed `< 0.05 m/s`). Compare any future baseline or trotting checkpoint with `--compare PATH`.*
 
 | Policy | Scenario | Survival | vx RMSE | vy RMSE | yaw RMSE | Height | Sat % | CoT |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

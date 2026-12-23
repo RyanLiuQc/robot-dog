@@ -13,6 +13,7 @@ Or run an automated scripted showcase:
 from __future__ import annotations
 
 import argparse
+import math
 import multiprocessing
 import tempfile
 import time
@@ -20,6 +21,7 @@ from multiprocessing.synchronize import Event as MpEvent
 from pathlib import Path
 
 from robot_dog.config import (
+    CONTROL_DT,
     DEFAULT_KD,
     DEFAULT_KP,
     MODELS_DIR,
@@ -27,7 +29,6 @@ from robot_dog.config import (
 )
 from robot_dog.controller import ControllerConfig, OnboardController
 from robot_dog.operator import ICE_FRICTION_SCALE, OperatorConfig, OperatorConsole
-from robot_dog.plant import PlantConfig, PlantServer
 from robot_dog.policy import OnnxPolicy, export_standing_onnx
 from robot_dog.training_spec import validate_onnx_metadata
 
@@ -77,7 +78,7 @@ def _scripted_operator_process(
             next_deadline += dt
             remaining = next_deadline - time.monotonic()
             if remaining > 0.0:
-                time.sleep(remaining)
+                stop_event.wait(remaining)
             elif remaining < -0.25:
                 next_deadline = time.monotonic()
 
@@ -129,6 +130,14 @@ def main() -> None:
     parser.add_argument("--disturbance-port", type=int, default=5559)
     args = parser.parse_args()
 
+    if args.duration_s is not None and (
+        not math.isfinite(args.duration_s) or args.duration_s <= 0
+    ):
+        raise SystemExit("--duration-s must be a positive finite number")
+
+    # Import PlantServer inside main() so spawned Controller/Operator children skip mujoco.
+    from robot_dog.plant import PlantConfig, PlantServer
+
     endpoints = ZmqEndpoints.from_ports(
         args.sensor_port,
         args.motor_port,
@@ -169,11 +178,7 @@ def main() -> None:
                 daemon=True,
             )
 
-        ctrl_proc.start()
-        if ops_proc is not None:
-            ops_proc.start()
-
-        max_ticks = None if args.duration_s is None else max(1, round(args.duration_s / 0.002))
+        max_ticks = None if args.duration_s is None else max(1, round(args.duration_s / CONTROL_DT))
         plant_cfg = PlantConfig(
             endpoints=endpoints,
             terrain=args.terrain,
@@ -181,6 +186,9 @@ def main() -> None:
             headless=args.headless,
         )
         try:
+            ctrl_proc.start()
+            if ops_proc is not None:
+                ops_proc.start()
             with PlantServer(plant_cfg) as plant:
                 metrics = plant.run(max_ticks=max_ticks)
             print(

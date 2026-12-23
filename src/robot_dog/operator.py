@@ -10,6 +10,7 @@ import argparse
 import csv
 import math
 import select
+import signal
 import sys
 import time
 from collections import deque
@@ -50,6 +51,13 @@ class OperatorState:
     shove_magnitude_n: float = 80.0
 
     def __post_init__(self) -> None:
+        for name in ("vx", "vy", "yaw_rate"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"{name} must be a finite float, got {val!r}")
+        for name in ("emergency_stop", "ice_enabled"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
         if self.shove_sign not in (-1, 1):
             raise ValueError(f"shove_sign must be -1 or 1, got {self.shove_sign!r}")
         if (
@@ -79,6 +87,17 @@ def apply_key(
         return state, None, None
     ch = key.lower()
 
+    if key in (" ", "!"):
+        return replace(state, vx=0.0, vy=0.0, yaw_rate=0.0, emergency_stop=True), None, None
+    if ch == "p":
+        force = (0.0, float(state.shove_sign * state.shove_magnitude_n), 0.0)
+        return replace(state, shove_sign=-state.shove_sign), force, None
+    if ch == "i":
+        new_ice = not state.ice_enabled
+        scale = ICE_FRICTION_SCALE if new_ice else 1.0
+        return replace(state, ice_enabled=new_ice), None, scale
+    if state.emergency_stop:
+        return state, None, None
     if ch == "w":
         new_vx = round(_clamp(state.vx + LINEAR_STEP, VX_MIN, VX_MAX), 3)
         return replace(state, vx=new_vx), None, None
@@ -99,15 +118,6 @@ def apply_key(
         return replace(state, yaw_rate=new_yaw), None, None
     if ch in ("x", "0"):
         return replace(state, vx=0.0, vy=0.0, yaw_rate=0.0), None, None
-    if ch == "p":
-        force = (0.0, float(state.shove_sign * state.shove_magnitude_n), 0.0)
-        return replace(state, shove_sign=-state.shove_sign), force, None
-    if ch == "i":
-        new_ice = not state.ice_enabled
-        scale = ICE_FRICTION_SCALE if new_ice else 1.0
-        return replace(state, ice_enabled=new_ice), None, scale
-    if key in (" ", "!"):
-        return replace(state, vx=0.0, vy=0.0, yaw_rate=0.0, emergency_stop=True), None, None
     return state, None, None
 
 
@@ -258,7 +268,9 @@ class OperatorConsole:
 
     def set_friction_scale(self, scale: float, now: float | None = None) -> DisturbanceCommand:
         """Immediately publish a ground/foot sliding friction multiplier to the Plant."""
-        return self._send_disturbance(friction_scale=scale, now=now)
+        cmd = self._send_disturbance(friction_scale=scale, now=now)
+        self.state = replace(self.state, ice_enabled=scale < 0.5)
+        return cmd
 
     def set_velocity(
         self,
@@ -300,6 +312,19 @@ class OperatorConsole:
                 friction_scale=friction_scale,
                 now=now,
             )
+        if key in (" ", "!") and self._vel_pub is not None:
+            # Push latched e-stop immediately without waiting for the next 20 Hz tick.
+            self._vel_pub.send(
+                VelocityCommand(
+                    seq=self._vel_seq,
+                    timestamp=self._validate_clock(now),
+                    vx=0.0,
+                    vy=0.0,
+                    yaw_rate=0.0,
+                    emergency_stop=True,
+                )
+            )
+            self._vel_seq += 1
         return self.state, dist_cmd
 
     def _poll_telemetry(self) -> TelemetryFrame | None:
@@ -424,33 +449,50 @@ class OperatorConsole:
         dt = 1.0 / self.config.rate_hz
         next_deadline = time.monotonic()
         last_print = 0.0
+        sig_stop = False
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            nonlocal sig_stop
+            sig_stop = True
+
+        signal.signal(signal.SIGTERM, _on_sigterm)
         try:
             tty.setcbreak(fd)
-            while stop_event is None or not stop_event.is_set():
+            while not sig_stop and (stop_event is None or not stop_event.is_set()):
                 now = time.monotonic()
                 wait_s = max(0.0, next_deadline - now)
                 ready, _, _ = select.select([sys.stdin], [], [], wait_s)
                 if ready:
                     ch = sys.stdin.read(1)
-                    if ch == "\x03":  # Ctrl+C
+                    if not ch or ch == "\x03":  # EOF/hangup or Ctrl+C
                         break
-                    self.handle_key(ch)
-                    last_print = 0.0  # Immediate HUD refresh on keypress.
-                    continue
+                    if ch == "\x1b":
+                        # Drain ANSI escape sequences (e.g. arrow keys) so they don't map to a/d.
+                        while select.select([sys.stdin], [], [], 0.005)[0]:
+                            esc_ch = sys.stdin.read(1)
+                            if not esc_ch or esc_ch.isalpha() or esc_ch == "~":
+                                break
+                    else:
+                        self.handle_key(ch)
+                        last_print = 0.0  # Immediate HUD refresh on keypress.
 
-                self.step_once()
+                now = time.monotonic()
+                if now >= next_deadline:
+                    self.step_once()
+                    next_deadline += dt
+                    if now - next_deadline > 0.25:
+                        next_deadline = now
+
                 if time.monotonic() - last_print >= 0.2:
                     sys.stdout.write("\x1b[2J\x1b[H" + self.format_hud() + "\n")
                     sys.stdout.flush()
                     last_print = time.monotonic()
-
-                next_deadline += dt
-                if time.monotonic() - next_deadline > 0.25:
-                    next_deadline = time.monotonic()
         except KeyboardInterrupt:
             pass
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            signal.signal(signal.SIGTERM, prev_sigterm)
         return self._ticks
 
     def close(self) -> None:

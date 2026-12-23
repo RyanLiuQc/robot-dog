@@ -154,6 +154,11 @@ def _run_episode(
     total_ticks = max(1, round(episode_s / CONTROL_DT))
     settle_ticks = min(total_ticks // 2, round(0.4 / CONTROL_DT))
     shove_start_tick = round(scenario.shove_time_s / CONTROL_DT)
+    if scenario.shove_force_n > 0.0 and shove_start_tick >= total_ticks:
+        raise ValueError(
+            f"Scenario {scenario.name!r}: shove_time_s ({scenario.shove_time_s}) "
+            f"must be < episode_s ({episode_s})"
+        )
     shove_end_tick = shove_start_tick + max(1, round(scenario.shove_duration_s / CONTROL_DT))
 
     rng = np.random.default_rng(seed)
@@ -202,14 +207,15 @@ def _run_episode(
             enable=True,
         )
 
-        last_power = 0.0
+        substep_power = 0.0
         for _ in range(PHYSICS_SUBSTEPS):
             q = data.qpos[qpos_adrs]
             dq = data.qvel[dof_adrs]
             torques = bank.compute_torques(q, dq, motor_cmd, watchdog_ok=True)
             data.ctrl[:] = torques
-            last_power = float(np.sum(np.abs(torques * dq)))
+            substep_power += float(np.sum(np.abs(torques * dq)))
             mujoco.mj_step(model, data)
+        last_power = substep_power / PHYSICS_SUBSTEPS
 
         # Ground-truth evaluation metrics (never fed back into estimator/policy).
         quat = tuple(float(v) for v in data.qpos[3:7])
@@ -227,6 +233,7 @@ def _run_episode(
             break
         if tick >= settle_ticks and (tilt > MAX_TILT_RAD or base_z < 0.12):
             survived = False
+            break
 
         heights.append(base_z)
         err_vx_sq.append(float((local_linvel[0] - scenario.cmd_vx) ** 2))
@@ -238,11 +245,13 @@ def _run_episode(
     if not heights or heights[-1] < 0.12:
         survived = False
 
+    nan_f = float("nan")
     return {
         "survived": survived,
-        "err_vx_sq": float(np.mean(err_vx_sq)) if err_vx_sq else 0.0,
-        "err_vy_sq": float(np.mean(err_vy_sq)) if err_vy_sq else 0.0,
-        "err_yaw_sq": float(np.mean(err_yaw_sq)) if err_yaw_sq else 0.0,
+        "active_friction": friction.active_friction,
+        "err_vx_sq": float(np.mean(err_vx_sq)) if err_vx_sq else nan_f,
+        "err_vy_sq": float(np.mean(err_vy_sq)) if err_vy_sq else nan_f,
+        "err_yaw_sq": float(np.mean(err_yaw_sq)) if err_yaw_sq else nan_f,
         "mean_height": float(np.mean(heights)) if heights else 0.0,
         "sat_rate": bank.saturation_rate,
         "mean_power": float(np.mean(powers)) if powers else 0.0,
@@ -321,7 +330,10 @@ def evaluate_policy_robustness(
             )
         )
 
-    # Friction-ladder sweep (35 N lateral tap at t=0.8 s) to find lowest surviving mu.
+    # Snapshot ONNX latency strictly from the core scenario workload.
+    pm = policy.build_metrics()
+
+    # Friction-ladder sweep (35 N planar tap at t=0.8 s, balance survival check).
     min_mu_survived: float | None = None
     ladder_ep_s = min(episode_s, 2.0)
     for scale in FRICTION_LADDER_SCALES:
@@ -344,11 +356,10 @@ def evaluate_policy_robustness(
             sensor_delay_steps=sensor_delay_steps,
         )
         if outcome["survived"]:
-            min_mu_survived = 0.8 * scale
+            min_mu_survived = float(outcome["active_friction"])
         else:
             break
 
-    pm = policy.build_metrics()
     return BenchmarkReport(
         policy_path=str(path),
         policy_label=label if label is not None else path.stem,

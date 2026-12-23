@@ -14,7 +14,6 @@ import pytest
 from robot_dog.config import CONTROL_DT, ZmqEndpoints
 from robot_dog.controller import ControllerConfig, OnboardController
 from robot_dog.operator import OperatorConfig, OperatorConsole
-from robot_dog.plant import PlantConfig, PlantServer
 from robot_dog.policy import export_standing_onnx
 from robot_dog.protocol import TelemetryFrame
 from robot_dog.sensors import NoiseConfig
@@ -72,7 +71,7 @@ def _operator_worker(
                 if vy > float(summary["max_abs_vy"] or 0.0):
                     summary["max_abs_vy"] = vy
                 if ops.state.emergency_stop:
-                    if all(t == 0.0 for t in telem.joint_torques):
+                    if all(t == 0.0 for t in telem.joint_torques) and not telem.watchdog_tripped:
                         summary["estop_zero_torques"] = True
                     summary["estop_height"] = telem.base_height
             time.sleep(0.02)
@@ -80,6 +79,9 @@ def _operator_worker(
 
 
 def test_three_process_sitl_steering_ice_shove_and_estop(tmp_path: Path) -> None:
+    # Keep PlantServer import local so spawned Controller/Operator children never import mujoco.
+    from robot_dog.plant import PlantConfig, PlantServer
+
     policy_path = export_standing_onnx(tmp_path / "stand.onnx", hidden_dims=(32, 32))
     ep = ZmqEndpoints.from_ports(
         _free_port(), _free_port(), _free_port(), _free_port(), _free_port()
@@ -95,8 +97,6 @@ def test_three_process_sitl_steering_ice_shove_and_estop(tmp_path: Path) -> None
     ops_proc = multiprocessing.Process(
         target=_operator_worker, args=(ep, stop_event, phase_queue, out_queue), daemon=True
     )
-    ctrl_proc.start()
-    ops_proc.start()
 
     plant_cfg = PlantConfig(
         endpoints=ep,
@@ -105,10 +105,13 @@ def test_three_process_sitl_steering_ice_shove_and_estop(tmp_path: Path) -> None
         headless=True,
     )
     try:
+        ctrl_proc.start()
+        ops_proc.start()
         with PlantServer(plant_cfg) as plant:
             t = 0.0
-            # Wait for Controller to connect and energize Plant.
-            for _ in range(150):
+            # Wait up to 5s wall time for spawned workers to connect and energize Plant.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
                 plant.step_once(now=t)
                 t += CONTROL_DT
                 if plant.watchdog.check(t):
@@ -116,7 +119,6 @@ def test_three_process_sitl_steering_ice_shove_and_estop(tmp_path: Path) -> None
                 time.sleep(0.005)
             assert plant.watchdog.check(t) is True
 
-            # Hold briefly, then tell Operator to steer + ice + shove.
             for _ in range(100):
                 plant.step_once(now=t)
                 t += CONTROL_DT
@@ -129,13 +131,17 @@ def test_three_process_sitl_steering_ice_shove_and_estop(tmp_path: Path) -> None
                 time.sleep(0.002)
 
             assert plant.friction.active_friction == pytest.approx(0.8 * 0.20)
+            assert ctrl_proc.is_alive()
 
-            # Trigger e-stop from Operator -> Controller disables motors -> Go2 collapses.
+            # Trigger e-stop from Operator -> Controller disables motors (NOT watchdog trip).
             phase_queue.put("estop")
             for _ in range(250):
                 plant.step_once(now=t)
                 t += CONTROL_DT
                 time.sleep(0.002)
+
+            assert ctrl_proc.is_alive()
+            assert ops_proc.is_alive()
     finally:
         stop_event.set()
         ops_proc.join(timeout=2.0)
@@ -145,6 +151,8 @@ def test_three_process_sitl_steering_ice_shove_and_estop(tmp_path: Path) -> None
                 proc.terminate()
                 proc.join(timeout=1.0)
 
+    assert ops_proc.exitcode == 0
+    assert ctrl_proc.exitcode == 0
     summary = out_queue.get(timeout=2.0)
     assert summary["watchdog_ok_active"] is True
     assert summary["saw_ice"] is True

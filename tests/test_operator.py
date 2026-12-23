@@ -22,7 +22,7 @@ from robot_dog.operator import (
     OperatorState,
     apply_key,
 )
-from robot_dog.protocol import TelemetryFrame, ZmqPublisher
+from robot_dog.protocol import DisturbanceCommand, TelemetryFrame, ZmqPublisher, ZmqSubscriber
 
 
 def _free_port() -> int:
@@ -94,7 +94,7 @@ def test_apply_key_steering_clamping_shove_ice_and_estop() -> None:
     assert apply_key(st, "z") == (st, None, None)
 
 
-def test_format_hud_states(tmp_path: Path) -> None:
+def test_format_hud_states() -> None:
     ep = _ephemeral_endpoints()
     with OperatorConsole(OperatorConfig(endpoints=ep)) as ops:
         hud_wait = ops.format_hud(None)
@@ -153,10 +153,19 @@ def test_operator_disturbance_pub_roundtrip() -> None:
     ep = _ephemeral_endpoints()
     with (
         OperatorConsole(OperatorConfig(endpoints=ep)) as ops,
+        ZmqSubscriber(ep.disturbance_addr, bind=False, conflate=False) as dist_sub,
         ZmqPublisher(ep.telemetry_addr, bind=True) as telem_pub,
     ):
-        assert ops.trigger_shove((0.0, 50.0, 0.0), now=1.0).shove_force == (0.0, 50.0, 0.0)
-        assert ops.set_friction_scale(0.25, now=1.1).friction_scale == pytest.approx(0.25)
+        time.sleep(0.05)
+        ops.trigger_shove((0.0, 50.0, 0.0), now=1.0)
+        ops.set_friction_scale(0.25, now=1.1)
+        assert ops.state.ice_enabled is True
+        time.sleep(0.03)
+        d1 = dist_sub.recv(DisturbanceCommand, timeout_ms=200)
+        d2 = dist_sub.recv(DisturbanceCommand, timeout_ms=200)
+        assert d1 is not None and d1.shove_force == (0.0, 50.0, 0.0)
+        assert d2 is not None and d2.friction_scale == pytest.approx(0.25)
+
         telem_pub.send(_sample_telem())
         with pytest.raises(ValueError, match="rate_hz"):
             OperatorConfig(rate_hz=0.0)
