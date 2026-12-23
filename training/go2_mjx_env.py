@@ -80,10 +80,10 @@ class Go2LocomotionEnv(Env):
         self.idx_map: MjxIndexMap = configure_mjx_model(mj_model, self.spec)
 
         # Improve float32 MJX contact stability and T4 speed: use condim=3 sliding friction
-        # on floor/feet and tuned solver iterations for stiff PD at sim_dt=0.004.
+        # on floor/feet and official go2_mjx.xml solver iteration count for fast T4 throughput.
         for gid in (self.idx_map.floor_geom_id, *self.idx_map.foot_geom_ids):
             mj_model.geom_condim[gid] = 3
-        mj_model.opt.iterations = 2
+        mj_model.opt.iterations = 1
         mj_model.opt.ls_iterations = 5
 
         key_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_KEY, "home")
@@ -450,10 +450,12 @@ def make_domain_randomization_fn(
 def train_go2_ppo(
     spec: TrainingSpec | None = None,
     *,
-    num_timesteps: int = 35_000_000,
+    num_timesteps: int = 32_000_000,
     num_envs: int = 4096,
+    num_evals: int = 7,
     seed: int = 0,
     progress_fn: Callable[[int, dict[str, Any]], None] | None = None,
+    policy_params_fn: Callable[..., Any] | None = None,
 ) -> tuple[Callable[..., Any], Any, dict[str, Any], Go2LocomotionEnv]:
     """Train Go2 locomotion PPO in MJX using exact ``TrainingSpec`` architecture."""
     cfg = spec if spec is not None else TrainingSpec.trotting()
@@ -470,10 +472,14 @@ def train_go2_ppo(
         else None
     )
 
+    extra_kwargs: dict[str, Any] = {}
+    if policy_params_fn is not None:
+        extra_kwargs["policy_params_fn"] = policy_params_fn
+
     make_inference_fn, params, metrics = ppo_train.train(
         environment=env,
         num_timesteps=num_timesteps,
-        num_evals=8,
+        num_evals=num_evals,
         num_eval_envs=128,
         deterministic_eval=True,
         reward_scaling=1.0,
@@ -494,5 +500,6 @@ def train_go2_ppo(
         network_factory=network_factory,
         randomization_fn=randomization_fn,
         progress_fn=progress_fn,
+        **extra_kwargs,
     )
     return make_inference_fn, params, metrics, env

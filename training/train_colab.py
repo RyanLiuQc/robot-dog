@@ -34,7 +34,7 @@ def main() -> None:
 
     profile = os.environ.get("GO2_PROFILE", "trot").strip().lower()
     enable_dr = os.environ.get("GO2_DR", "1").strip() not in ("0", "false", "False", "no")
-    num_timesteps = int(os.environ.get("GO2_TIMESTEPS", "35000000"))
+    num_timesteps = int(os.environ.get("GO2_TIMESTEPS", "32000000"))
     num_envs = int(os.environ.get("GO2_NUM_ENVS", "4096"))
     seed = int(os.environ.get("GO2_SEED", "0"))
     if profile == "trot":
@@ -72,20 +72,48 @@ def main() -> None:
             flush=True,
         )
 
+    out_dir = repo_dir / "models"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def policy_params_fn(current_step: int, _make_policy: object, ckpt_params: tuple) -> None:
+        if current_step <= 0:
+            return
+        try:
+            norm_s, pol_p = ckpt_params[0], ckpt_params[1]
+            ckpt_onnx = out_dir / f"go2_policy_{tag}_latest.onnx"
+            ckpt_npz = out_dir / f"go2_policy_{tag}_latest.npz"
+            export_brax_ppo_to_onnx(
+                ckpt_onnx,
+                norm_s,
+                pol_p,
+                spec=spec,
+                extra_metadata={
+                    "seed": str(seed),
+                    "timesteps": str(int(current_step)),
+                    "checkpoint": "latest",
+                },
+            )
+            c_mean, c_std, c_layers = extract_brax_ppo_weights(
+                norm_s, pol_p, obs_dim=spec.obs_dim
+            )
+            save_mlp_checkpoint_npz(ckpt_npz, c_mean, c_std, c_layers, spec=spec)
+            print(f"[ckpt] Saved latest checkpoint at {int(current_step):,} steps", flush=True)
+        except Exception as exc:
+            print(f"[ckpt] WARNING: failed to save checkpoint: {exc}", flush=True)
+
     make_inference_fn, params, final_metrics, _env = train_go2_ppo(
         spec,
         num_timesteps=num_timesteps,
         num_envs=num_envs,
         seed=seed,
         progress_fn=progress_fn,
+        policy_params_fn=policy_params_fn,
     )
     wall_s = time.monotonic() - t0
     print(f"Training completed in {wall_s:.1f}s ({wall_s / 60.0:.2f} min)", flush=True)
     print(f"Final metrics: {final_metrics}", flush=True)
 
     normalizer_state, policy_params = params[0], params[1]
-    out_dir = repo_dir / "models"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     onnx_path = export_brax_ppo_to_onnx(
         out_dir / f"go2_policy_{tag}.onnx",
