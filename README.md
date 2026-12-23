@@ -56,7 +56,7 @@ Run tests and linting:
 
 ## Live 3D Demo (3-Process SITL on macOS)
 
-Uses `models/go2_policy_dr.onnx` automatically if present (or falls back to a generated standing ONNX policy).
+Uses `models/go2_policy_trot.onnx` automatically if present (falling back to `models/go2_policy_dr.onnx`, then a generated standing ONNX policy).
 
 ```bash
 # Terminal 1: Launch Plant (3D viewer) + Onboard Controller processes
@@ -81,8 +81,8 @@ Train with `google-colab-cli` (see `training/train_colab.py`) or open `training/
 ```bash
 uv tool install google-colab-cli
 colab new --session go2-train --gpu T4
-colab exec --session go2-train --timeout 0 --env GO2_DR=1 --env GO2_TIMESTEPS=10000000 --env GO2_NUM_ENVS=2048 --file training/train_colab.py
-colab download --session go2-train /content/robot-dog/models/go2_policy_dr.onnx models/go2_policy_dr.onnx
+colab exec --session go2-train --timeout 0 --env GO2_PROFILE=trot --env GO2_DR=1 --env GO2_TIMESTEPS=32000000 --env GO2_NUM_ENVS=4096 --file training/train_colab.py
+colab download --session go2-train /content/robot-dog/models/go2_policy_trot.onnx models/go2_policy_trot.onnx
 colab stop --session go2-train
 ```
 
@@ -91,7 +91,7 @@ colab stop --session go2-train
 ```bash
 .venv/bin/python scripts/bench_plant.py
 .venv/bin/python scripts/bench_sitl.py
-.venv/bin/python scripts/bench_robustness.py --policy models/go2_policy_dr.onnx --seeds 5
+.venv/bin/python scripts/bench_robustness.py --policy models/go2_policy_trot.onnx --compare models/go2_policy_dr.onnx --seeds 5
 ```
 
 ### Real-Time SITL Systems Metrics (MacBook Air M2, 8 GB)
@@ -104,18 +104,22 @@ colab stop --session go2-train
 | Watchdog fail-safe cutoff (controller killed) | `51.86 ms` (`0` spurious active trips / `1` crash trip) |
 | Sensor sample → sub cross-process ZMQ (`delay_steps=0`) | P50 `0.255 ms` / P95 `0.450 ms` |
 
-### Robustness Suite (`go2_policy_dr.onnx`, 10M steps DR on Colab T4, 5 seeds)
+### Robustness A/B Suite (`go2_policy_trot` V2 vs `go2_policy_dr` V1, 5 seeds)
 
-*Note: this 10M-step DR checkpoint is a balancing/disturbance-hardened policy (survives down to `μ = 0.10` ice and `80 N` planar shoves; CoT is reported as `n/a (static)` when mean speed `< 0.05 m/s`). Compare any future baseline or trotting checkpoint with `--compare PATH`.*
+V2 (`go2_policy_trot.onnx`) uses a **5-frame proprioceptive history stack** (`obs_dim=225`, `256→128` Tanh MLP) trained for `33.4M` steps on Colab T4 (`53.4 min`, `Max |JAX - ONNX| = 0.000002`, `iterations=2`). Compared to the V1 standing/balancing baseline (`go2_policy_dr.onnx`), V2 slashes `flat_nominal` `vx RMSE` by **72.6%** (`0.482 → 0.132 m/s`) with finite Cost of Transport across every scenario.
 
 | Policy | Scenario | Survival | vx RMSE | vy RMSE | yaw RMSE | Height | Sat % | CoT |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| go2_policy_dr | flat_nominal | 100% | 0.482 m/s | 0.024 m/s | 0.026 rad/s | 0.235 m | 0.0% | n/a (static) |
-| go2_policy_dr | push_recovery (`80 N`) | 100% | 0.285 m/s | 0.037 m/s | 0.029 rad/s | 0.237 m | 0.0% | n/a (static) |
-| go2_policy_dr | ice_slip (`μ=0.20`, `40 N`) | 100% | 0.282 m/s | 0.028 m/s | 0.014 rad/s | 0.239 m | 0.0% | n/a (static) |
-| go2_policy_dr | rough_terrain | 100% | 0.285 m/s | 0.025 m/s | 0.025 rad/s | 0.238 m | 0.0% | n/a (static) |
+| **go2_policy_trot (V2)** | flat_nominal | 100% | **0.132 m/s** | 0.042 m/s | 0.070 rad/s | 0.253 m | 0.0% | 1.68 |
+| **go2_policy_trot (V2)** | push_recovery (`80 N`) | 100% | **0.153 m/s** | 0.057 m/s | 0.063 rad/s | 0.246 m | 0.0% | 1.39 |
+| **go2_policy_trot (V2)** | ice_slip (`μ=0.20`, `40 N`) | 100% | **0.084 m/s** | 0.040 m/s | 0.053 rad/s | 0.246 m | 0.0% | 1.17 |
+| **go2_policy_trot (V2)** | rough_terrain | 100% | **0.157 m/s** | 0.036 m/s | 0.059 rad/s | 0.247 m | 0.0% | 1.58 |
+| go2_policy_dr (V1) | flat_nominal | 100% | 0.482 m/s | 0.024 m/s | 0.026 rad/s | 0.235 m | 0.0% | n/a (static) |
+| go2_policy_dr (V1) | push_recovery (`80 N`) | 100% | 0.285 m/s | 0.037 m/s | 0.029 rad/s | 0.237 m | 0.0% | n/a (static) |
+| go2_policy_dr (V1) | ice_slip (`μ=0.20`, `40 N`) | 100% | 0.282 m/s | 0.028 m/s | 0.014 rad/s | 0.239 m | 0.0% | n/a (static) |
+| go2_policy_dr (V1) | rough_terrain | 100% | 0.285 m/s | 0.025 m/s | 0.025 rad/s | 0.238 m | 0.0% | n/a (static) |
 
-Minimum slippery friction survived in ladder sweep: **`μ = 0.10`** (`kp=35.0, kd=0.5`, `Max |JAX - ONNX| = 0.000001`).
+Minimum slippery friction survived in ladder sweep: **`μ = 0.10`** for both policies (`kp=35.0, kd=0.5`, V2 ONNX mean/P99 `0.018 / 0.064 ms`, V1 ONNX mean/P99 `0.010 / 0.044 ms`).
 
 ## Roadmap
 
@@ -124,6 +128,10 @@ Minimum slippery friction survived in ladder sweep: **`μ = 0.10`** (`kp=35.0, k
 - [x] **M3:** Onboard Controller Process (500 Hz proprioceptive state estimator, 50 Hz ONNX policy runner, safety watchdog & e-stop latching).
 - [x] **M4:** Google Colab T4 MuJoCo MJX (JAX) PPO training env, CLI & notebook with domain randomization and verified ONNX export.
 - [x] **M5:** Operator Console (20 Hz steering, live shove/ice triggers, telemetry HUD & CSV logger), unified 3-process launcher, and reproducible robustness benchmark suite.
+- [x] **M6:** Agile history-conditioned trotting policy (5-frame obs history, Colab T4 MJX reward overhaul, `go2_policy_trot.onnx` verified at `0.132 m/s` flat `vx RMSE`, 100% survival, `Max |JAX - ONNX| = 0.000002`).
+- [ ] **M7:** Hierarchical Skill Supervisor FSM (`IDLE ↔ TROT ↔ RECOVER ↔ ESTOP`) + dedicated Colab T4 fall-recovery (`get-up`) ONNX policy.
+- [ ] **M8:** Autonomous `Navigator` 4th ZMQ process (simulated 2D LiDAR + noisy pose, local occupancy grid, `A*` + `DWA` obstacle avoidance).
+- [ ] **M9:** Zero-drop ZMQ Flight Recorder (`.jsonl.gz` bags), deterministic offline replay harness, and automated HTML/PNG mission scorecard generator.
 
 ## Attribution
 

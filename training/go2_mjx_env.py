@@ -80,7 +80,8 @@ class Go2LocomotionEnv(Env):
         self.idx_map: MjxIndexMap = configure_mjx_model(mj_model, self.spec)
 
         # Improve float32 MJX contact stability and T4 speed: use condim=3 sliding friction
-        # on floor/feet and iterations=2 so contacts stay crisp enough for active trotting.
+        # on floor/feet. Empirically iterations=2 / ls_iterations=5 is the T4 sweet spot:
+        # faster than 4/8 while avoiding the mushy contacts seen at iterations=1.
         for gid in (self.idx_map.floor_geom_id, *self.idx_map.foot_geom_ids):
             mj_model.geom_condim[gid] = 3
         mj_model.opt.iterations = 2
@@ -292,9 +293,10 @@ class Go2LocomotionEnv(Env):
         ).astype(jp.float32) * is_moving
 
         foot_vel_sq = jp.sum(jp.square((foot_xy - prev_foot_xy) / self.spec.policy_dt), axis=-1)
-        valid_slip = (~was_reset).astype(jp.float32)
-        feet_slip = (
-            jp.sum(jp.where(in_contact, jp.minimum(foot_vel_sq, 4.0), 0.0)) * valid_slip
+        feet_slip = jp.where(
+            was_reset,
+            0.0,
+            jp.sum(jp.where(in_contact, jp.minimum(foot_vel_sq, 4.0), 0.0)),
         )
 
         orientation_pen = jp.sum(jp.square(proj_g[:2]))

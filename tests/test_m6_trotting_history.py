@@ -122,6 +122,14 @@ def test_training_spec_trotting_metadata_and_strict_validation() -> None:
         validate_onnx_metadata(meta, expected_obs_dim=OBS_DIM)
     with pytest.raises(ValueError, match="positive integer"):
         validate_onnx_metadata(dict(meta, obs_history_len="5.0"))
+    with pytest.raises(ValueError, match="positive integer"):
+        validate_onnx_metadata(dict(meta, obs_history_len="0"))
+    with pytest.raises(ValueError, match="positive integer"):
+        validate_onnx_metadata(dict(meta, obs_history_len="٥"))
+    with pytest.raises(ValueError, match="positive integer"):
+        validate_onnx_metadata(dict(meta, obs_history_len="²"))
+    with pytest.raises(ValueError, match="positive integer"):
+        validate_onnx_metadata(dict(meta, action_dim="0"))
     with pytest.raises(ValueError, match="out of range"):
         validate_onnx_metadata(dict(meta, obs_history_len=str(MAX_OBS_HISTORY_LEN + 1)))
     with pytest.raises(ValueError, match="config.OBS_DIM"):
@@ -237,6 +245,47 @@ def test_controller_pushes_history_at_50hz_and_resets_on_recovery(tmp_path: Path
         ctrl.process_sensor(_make_sensor(POLICY_DECIMATION + 1, q_val=-0.2), now=0.024)
         assert ctrl._last_action[0] == pytest.approx(-0.2, abs=1e-5)
         assert ctrl._last_action[1] == pytest.approx(-0.2, abs=1e-5)
+
+
+def test_controller_in_tick_recovery_clears_stale_last_action_history(tmp_path: Path) -> None:
+    # Probe outputs newest & previous last_action[0] (obs index 33) plus a bias so
+    # pre-fault action is unmistakably non-zero.
+    hist_len = 3
+    in_dim = OBS_DIM * hist_len
+    w = np.zeros((in_dim, ACTION_DIM), dtype=np.float32)
+    b = np.zeros((ACTION_DIM,), dtype=np.float32)
+    w[33, 0] = 1.0  # newest frame last_action[0]
+    w[OBS_DIM + 33, 1] = 1.0  # t-1 frame last_action[0]
+    b[0] = 0.25
+    spec = TrainingSpec(obs_history_len=hist_len, output_tanh=False)
+    policy_path = export_mlp_to_onnx(
+        tmp_path / "recover_probe.onnx",
+        [(w, b)],
+        activation="tanh",
+        output_activation="none",
+        metadata=spec.to_onnx_metadata(),
+    )
+
+    ep = ZmqEndpoints.from_ports(16565, 16566, 16567, 16568, 16569)
+    cfg = ControllerConfig(policy_path=policy_path, endpoints=ep)
+    with OnboardController(cfg) as ctrl:
+        # Normal tick -> _last_action[0] becomes 0.25.
+        ctrl.process_sensor(_make_sensor(0), now=0.0)
+        assert ctrl._last_action[0] == pytest.approx(0.25, abs=1e-5)
+
+        # Trigger tilt fault (90 deg roll).
+        tilted = (0.70710678, 0.70710678, 0.0, 0.0)
+        fault_cmd = ctrl.process_sensor(_make_sensor(1, quat=tilted), now=0.002)
+        assert fault_cmd.enable is False
+
+        # Recover upright for 10 hold ticks (default recovery_hold_ticks=10).
+        # The in-tick recovering branch must reset last_action & history BEFORE pushing,
+        # so the policy sees last_action[0] == 0.0 in BOTH frame t and frame t-1.
+        for i in range(10):
+            rec_cmd = ctrl.process_sensor(_make_sensor(2 + i), now=0.004 + i * 0.002)
+        assert rec_cmd.enable is True
+        assert ctrl._last_action[0] == pytest.approx(0.25, abs=1e-5)
+        assert ctrl._last_action[1] == pytest.approx(0.0, abs=1e-5)
 
 
 def test_benchmark_supports_multiframe_policy(tmp_path: Path) -> None:

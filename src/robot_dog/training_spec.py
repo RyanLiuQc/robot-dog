@@ -50,9 +50,12 @@ def _check_range(name: str, lo_hi: tuple[float, float], *, positive: bool) -> No
 
 def _parse_strict_int(name: str, raw: str) -> int:
     text = raw.strip()
-    if not text or (text.startswith("-") and text[1:].isdigit()) or not text.isdigit():
+    if not text or not (text.isascii() and text.isdigit()):
         raise ValueError(f"ONNX metadata {name} must be a positive integer, got {raw!r}")
-    return int(text)
+    val = int(text)
+    if val < 1:
+        raise ValueError(f"ONNX metadata {name} must be a positive integer, got {raw!r}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -191,7 +194,7 @@ def validate_onnx_metadata(
         raise ValueError(
             f"ONNX metadata obs_dim={meta_obs_dim} != model input obs_dim={expected_obs_dim}"
         )
-    if int(metadata["action_dim"]) != ACTION_DIM:
+    if _parse_strict_int("action_dim", metadata["action_dim"]) != ACTION_DIM:
         raise ValueError(
             f"ONNX action_dim={metadata['action_dim']} != config.ACTION_DIM={ACTION_DIM}"
         )
