@@ -30,7 +30,7 @@ from robot_dog.config import (
     WATCHDOG_TIMEOUT_S,
     ZmqEndpoints,
 )
-from robot_dog.estimator import StateEstimator
+from robot_dog.estimator import ObsHistoryBuffer, StateEstimator
 from robot_dog.policy import OnnxPolicy, action_to_target_pos
 from robot_dog.protocol import (
     MotorCommand,
@@ -119,7 +119,10 @@ class OnboardController:
             max_tilt_rad=config.max_tilt_rad,
         )
         self.policy = OnnxPolicy(config.policy_path)
-        self.policy_meta_gains = validate_onnx_metadata(self.policy.metadata)
+        self.policy_meta_gains = validate_onnx_metadata(
+            self.policy.metadata, expected_obs_dim=self.policy.obs_dim
+        )
+        self._obs_history = ObsHistoryBuffer(history_len=self.policy.obs_history_len)
 
         self._kp_tuple = (float(config.kp),) * NUM_JOINTS
         self._kd_tuple = (float(config.kd),) * NUM_JOINTS
@@ -196,6 +199,7 @@ class OnboardController:
 
     def _reset_policy_state(self) -> None:
         self.estimator.reset()
+        self._obs_history.reset()
         self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
         self._target_pos = DEFAULT_JOINT_ANGLES
         self._force_policy_tick = True
@@ -292,8 +296,9 @@ class OnboardController:
         self._record_safety_state(safe)
 
         if recovering:
-            # Avoid re-enabling motors with pre-fault stale targets/action/EMA state.
+            # Avoid re-enabling motors with pre-fault stale targets/action/EMA/history state.
             self.estimator.reset()
+            self._obs_history.reset()
             self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
             self._target_pos = DEFAULT_JOINT_ANGLES
             self._force_policy_tick = True
@@ -304,7 +309,8 @@ class OnboardController:
             or (self._control_ticks % self.config.policy_decimation == 0)
         )
         if run_policy:
-            action = self.policy.infer(estimate.obs)
+            stacked_obs = self._obs_history.push(estimate.obs)
+            action = self.policy.infer(stacked_obs)
             self._last_action = action
             self._target_pos = action_to_target_pos(action)
             self._policy_ticks += 1
@@ -429,7 +435,8 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    meta_gains = validate_onnx_metadata(OnnxPolicy(args.policy).metadata)
+    pol = OnnxPolicy(args.policy)
+    meta_gains = validate_onnx_metadata(pol.metadata, expected_obs_dim=pol.obs_dim)
     kp = meta_gains.get("kp", DEFAULT_KP) if args.kp is None else args.kp
     kd = meta_gains.get("kd", DEFAULT_KD) if args.kd is None else args.kd
     endpoints = ZmqEndpoints.from_ports(

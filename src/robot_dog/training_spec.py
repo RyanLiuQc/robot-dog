@@ -14,7 +14,9 @@ from robot_dog.config import (
     ACTION_DIM,
     ACTION_SCALE,
     DEFAULT_JOINT_ANGLES,
+    DEFAULT_TROT_HISTORY_LEN,
     JOINT_NAMES,
+    MAX_OBS_HISTORY_LEN,
     OBS_DIM,
     POLICY_DT,
     TORQUE_LIMITS,
@@ -46,6 +48,13 @@ def _check_range(name: str, lo_hi: tuple[float, float], *, positive: bool) -> No
         raise ValueError(f"{name} entries must be > 0, got {lo_hi!r}")
 
 
+def _parse_strict_int(name: str, raw: str) -> int:
+    text = raw.strip()
+    if not text or (text.startswith("-") and text[1:].isdigit()) or not text.isdigit():
+        raise ValueError(f"ONNX metadata {name} must be a positive integer, got {raw!r}")
+    return int(text)
+
+
 @dataclass(frozen=True)
 class TrainingSpec:
     """Shared contract for MJX PPO training, domain randomization, and ONNX export."""
@@ -54,7 +63,7 @@ class TrainingSpec:
     kd: float = 0.5
     sim_dt: float = 0.004
     policy_dt: float = POLICY_DT
-    obs_dim: int = OBS_DIM
+    obs_history_len: int = 1
     action_dim: int = ACTION_DIM
     action_scale: float = ACTION_SCALE
     action_clip: float = ACTION_CLIP
@@ -72,8 +81,15 @@ class TrainingSpec:
     push_vel_range: tuple[float, float] = (-0.6, 0.6)
 
     def __post_init__(self) -> None:
-        if self.obs_dim != OBS_DIM:
-            raise ValueError(f"obs_dim ({self.obs_dim}) must match config.OBS_DIM ({OBS_DIM})")
+        if (
+            isinstance(self.obs_history_len, bool)
+            or not isinstance(self.obs_history_len, int)
+            or not (1 <= self.obs_history_len <= MAX_OBS_HISTORY_LEN)
+        ):
+            raise ValueError(
+                f"obs_history_len must be an int in [1, {MAX_OBS_HISTORY_LEN}], "
+                f"got {self.obs_history_len!r}"
+            )
         if self.action_dim != ACTION_DIM:
             raise ValueError(
                 f"action_dim ({self.action_dim}) must match config.ACTION_DIM ({ACTION_DIM})"
@@ -101,6 +117,23 @@ class TrainingSpec:
         _check_range("push_vel_range", self.push_vel_range, positive=False)
 
     @property
+    def obs_dim(self) -> int:
+        return OBS_DIM * self.obs_history_len
+
+    @classmethod
+    def trotting(cls, *, enable_domain_randomization: bool = True) -> TrainingSpec:
+        """Preset for V2 agile 5-frame history-conditioned trotting."""
+        return cls(
+            kp=35.0,
+            kd=0.5,
+            obs_history_len=DEFAULT_TROT_HISTORY_LEN,
+            hidden_dims=(256, 128),
+            enable_domain_randomization=enable_domain_randomization,
+            friction_range=(0.20, 1.2),
+            push_vel_range=(-0.45, 0.45),
+        )
+
+    @property
     def physics_substeps(self) -> int:
         return round(self.policy_dt / self.sim_dt)
 
@@ -108,6 +141,7 @@ class TrainingSpec:
         """Serialize runtime-compatibility metadata for embedding inside ``policy.onnx``."""
         return {
             "obs_dim": str(self.obs_dim),
+            "obs_history_len": str(self.obs_history_len),
             "action_dim": str(self.action_dim),
             "action_scale": f"{self.action_scale:.8g}",
             "action_clip": f"{self.action_clip:.8g}",
@@ -121,7 +155,11 @@ class TrainingSpec:
         }
 
 
-def validate_onnx_metadata(metadata: Mapping[str, str]) -> dict[str, float]:
+def validate_onnx_metadata(
+    metadata: Mapping[str, str],
+    *,
+    expected_obs_dim: int | None = None,
+) -> dict[str, float]:
     """Validate embedded ONNX contract metadata against local ``config.py``.
 
     Returns parsed ``{"kp": ..., "kd": ...}`` when present. Legacy policies
@@ -134,8 +172,25 @@ def validate_onnx_metadata(metadata: Mapping[str, str]) -> dict[str, float]:
     if missing:
         raise ValueError(f"Incomplete ONNX metadata (missing {missing})")
 
-    if int(metadata["obs_dim"]) != OBS_DIM:
-        raise ValueError(f"ONNX obs_dim={metadata['obs_dim']} != config.OBS_DIM={OBS_DIM}")
+    if "obs_history_len" in metadata:
+        hist_len = _parse_strict_int("obs_history_len", metadata["obs_history_len"])
+        if not (1 <= hist_len <= MAX_OBS_HISTORY_LEN):
+            raise ValueError(
+                f"ONNX obs_history_len={hist_len} out of range [1, {MAX_OBS_HISTORY_LEN}]"
+            )
+    else:
+        hist_len = 1
+
+    meta_obs_dim = _parse_strict_int("obs_dim", metadata["obs_dim"])
+    if meta_obs_dim != OBS_DIM * hist_len:
+        raise ValueError(
+            f"ONNX obs_dim={meta_obs_dim} != config.OBS_DIM * obs_history_len "
+            f"({OBS_DIM} * {hist_len} = {OBS_DIM * hist_len})"
+        )
+    if expected_obs_dim is not None and meta_obs_dim != expected_obs_dim:
+        raise ValueError(
+            f"ONNX metadata obs_dim={meta_obs_dim} != model input obs_dim={expected_obs_dim}"
+        )
     if int(metadata["action_dim"]) != ACTION_DIM:
         raise ValueError(
             f"ONNX action_dim={metadata['action_dim']} != config.ACTION_DIM={ACTION_DIM}"

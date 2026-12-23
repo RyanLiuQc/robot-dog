@@ -19,7 +19,7 @@ from brax.training.agents.ppo import networks as ppo_networks
 from brax.training.agents.ppo import train as ppo_train
 from mujoco import mjx
 
-from robot_dog.config import GO2_MJX_SCENE_XML, MAX_TILT_RAD
+from robot_dog.config import GO2_MJX_SCENE_XML, MAX_TILT_RAD, OBS_DIM
 from robot_dog.mjx_align import MjxIndexMap, configure_mjx_model
 from robot_dog.training_spec import TrainingSpec
 
@@ -39,13 +39,29 @@ def _quat_to_projected_gravity(q: jax.Array) -> jax.Array:
 
 
 def _sample_command(rng: jax.Array) -> jax.Array:
-    """Sample body-frame velocity target ``(vx, vy, yaw_rate)``."""
-    rng_vx, rng_vy, rng_yaw, rng_stop = jax.random.split(rng, 4)
-    vx = jax.random.uniform(rng_vx, (), minval=-0.6, maxval=1.0)
-    vy = jax.random.uniform(rng_vy, (), minval=-0.4, maxval=0.4)
-    yaw = jax.random.uniform(rng_yaw, (), minval=-0.8, maxval=0.8)
-    is_stand = jax.random.uniform(rng_stop, ()) < 0.1
-    return jp.where(is_stand, jp.zeros(3), jp.array([vx, vy, yaw]))
+    """Sample body-frame velocity target ``(vx, vy, yaw_rate)`` biased toward active trotting."""
+    rng_mode, rng_vx, rng_vy, rng_yaw, rng_fwd = jax.random.split(rng, 5)
+    mode = jax.random.uniform(rng_mode, ())
+    is_stand = mode < 0.15
+    is_forward = (mode >= 0.15) & (mode < 0.575)
+
+    # Forward-focused trotting regime (high speed clarity)
+    fwd_vx = jax.random.uniform(rng_vx, (), minval=0.4, maxval=1.2)
+    fwd_vy = jax.random.uniform(rng_vy, (), minval=-0.2, maxval=0.2)
+    fwd_yaw = jax.random.uniform(rng_yaw, (), minval=-0.4, maxval=0.4)
+    fwd_cmd = jp.array([fwd_vx, fwd_vy, fwd_yaw])
+
+    # Omnidirectional trotting regime with minimum-speed enforcement
+    omni_vx = jax.random.uniform(rng_fwd, (), minval=-0.6, maxval=1.2)
+    omni_vy = jax.random.uniform(rng_vy, (), minval=-0.45, maxval=0.45)
+    omni_yaw = jax.random.uniform(rng_yaw, (), minval=-0.9, maxval=0.9)
+    omni_raw = jp.array([omni_vx, omni_vy, omni_yaw])
+    lin_norm = jp.linalg.norm(omni_raw[:2])
+    omni_vx_safe = jp.where((lin_norm < 0.25) & (jp.abs(omni_yaw) < 0.35), 0.5, omni_vx)
+    omni_cmd = jp.array([omni_vx_safe, omni_vy, omni_yaw])
+
+    active_cmd = jp.where(is_forward, fwd_cmd, omni_cmd)
+    return jp.where(is_stand, jp.zeros(3, dtype=jp.float32), active_cmd)
 
 
 class Go2LocomotionEnv(Env):
@@ -64,11 +80,11 @@ class Go2LocomotionEnv(Env):
         self.idx_map: MjxIndexMap = configure_mjx_model(mj_model, self.spec)
 
         # Improve float32 MJX contact stability and T4 speed: use condim=3 sliding friction
-        # on floor/feet and enough solver iterations for stiff PD at sim_dt=0.004.
+        # on floor/feet and tuned solver iterations for stiff PD at sim_dt=0.004.
         for gid in (self.idx_map.floor_geom_id, *self.idx_map.foot_geom_ids):
             mj_model.geom_condim[gid] = 3
-        mj_model.opt.iterations = 4
-        mj_model.opt.ls_iterations = 8
+        mj_model.opt.iterations = 2
+        mj_model.opt.ls_iterations = 5
 
         key_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_KEY, "home")
         if key_id >= 0:
@@ -80,6 +96,10 @@ class Go2LocomotionEnv(Env):
         self._qpos_adrs = jp.array(self.idx_map.qpos_adrs, dtype=jp.int32)
         self._dof_adrs = jp.array(self.idx_map.dof_adrs, dtype=jp.int32)
         self._actuator_ids = jp.array(self.idx_map.actuator_ids, dtype=jp.int32)
+        self._foot_geom_ids = jp.array(self.idx_map.foot_geom_ids, dtype=jp.int32)
+        self._foot_radius = float(mj_model.geom_size[self.idx_map.foot_geom_ids[0], 0])
+        self._hip_indices = jp.array([0, 3, 6, 9], dtype=jp.int32)
+        self._history_len = self.spec.obs_history_len
 
         self.sys = mjx.put_model(mj_model)
         self._substeps = self.spec.physics_substeps
@@ -141,13 +161,20 @@ class Go2LocomotionEnv(Env):
 
         cmd = _sample_command(rng_cmd)
         last_action = jp.zeros(self.spec.action_dim, dtype=jp.float32)
-        obs, _ = self._compute_obs(data, cmd, last_action, rng_obs)
+        frame_obs, _ = self._compute_obs(data, cmd, last_action, rng_obs)
+        obs = jp.tile(frame_obs, (self._history_len,))
+        init_foot_xy = data.geom_xpos[self._foot_geom_ids, :2]
 
         info = {
             "rng": rng,
             "cmd": cmd,
             "init_cmd": cmd,
             "last_action": last_action,
+            "obs_history": obs,
+            "init_obs_history": obs,
+            "air_time": jp.zeros(4, dtype=jp.float32),
+            "foot_xy": init_foot_xy,
+            "init_foot_xy": init_foot_xy,
             "step": jp.array(0, dtype=jp.int32),
         }
         metrics = {
@@ -155,6 +182,8 @@ class Go2LocomotionEnv(Env):
             "tracking_yaw": jp.array(0.0),
             "lin_vel_err": jp.array(0.0),
             "yaw_vel_err": jp.array(0.0),
+            "forward_vel": jp.array(0.0),
+            "air_time_mean": jp.array(0.0),
             "torque_sq": jp.array(0.0),
             "base_height": data.qpos[2],
         }
@@ -170,6 +199,15 @@ class Go2LocomotionEnv(Env):
             was_reset, jp.zeros_like(state.info["last_action"]), state.info["last_action"]
         )
         prev_cmd = jp.where(was_reset, state.info["init_cmd"], state.info["cmd"])
+        prev_hist = jp.where(
+            was_reset, state.info["init_obs_history"], state.info["obs_history"]
+        )
+        prev_air_time = jp.where(
+            was_reset, jp.zeros(4, dtype=jp.float32), state.info["air_time"]
+        )
+        prev_foot_xy = jp.where(
+            was_reset, state.info["init_foot_xy"], state.info["foot_xy"]
+        )
 
         rng, rng_cmd, rng_push, rng_obs = jax.random.split(state.info["rng"], 4)
         step_idx = prev_step + 1
@@ -185,10 +223,10 @@ class Go2LocomotionEnv(Env):
         fresh_targets = self._default_q + self.spec.action_scale * raw_action
 
         data = state.pipeline_state
-        # Random lateral velocity shove during DR training (every ~3 s on average).
+        # Random lateral velocity shove during DR training (every ~5 s on average).
         if self.spec.enable_domain_randomization:
             r_prob, r_vx, r_vy = jax.random.split(rng_push, 3)
-            do_push = jax.random.uniform(r_prob, ()) < (self.spec.policy_dt / 3.0)
+            do_push = jax.random.uniform(r_prob, ()) < (self.spec.policy_dt / 5.0)
             lo_p, hi_p = self.spec.push_vel_range
             dv = jp.array(
                 [
@@ -216,7 +254,11 @@ class Go2LocomotionEnv(Env):
         resample = (step_idx % 250) == 0
         cmd = jp.where(resample, _sample_command(rng_cmd), prev_cmd)
 
-        obs, proj_g = self._compute_obs(data, cmd, raw_action, rng_obs)
+        frame_obs, proj_g = self._compute_obs(data, cmd, raw_action, rng_obs)
+        if self._history_len > 1:
+            obs = jp.concatenate([frame_obs, prev_hist[:-OBS_DIM]])
+        else:
+            obs = frame_obs
 
         # Body-frame base linear/angular velocity directly from post-step qpos/qvel.
         local_linvel = _quat_inv_rotate(data.qpos[3:7], data.qvel[:3])
@@ -227,15 +269,45 @@ class Go2LocomotionEnv(Env):
         tracking_lin = jp.exp(-lin_err_sq / 0.25)
         tracking_yaw = jp.exp(-yaw_err_sq / 0.25)
 
+        cmd_speed = jp.linalg.norm(cmd[:2])
+        is_moving = ((cmd_speed > 0.08) | (jp.abs(cmd[2]) > 0.1)).astype(jp.float32)
+        is_stand_cmd = 1.0 - is_moving
+
+        # Foot contact / air-time / diagonal trot phase / slip metrics (FL, FR, RL, RR order).
+        foot_pos = data.geom_xpos[self._foot_geom_ids]
+        foot_z = foot_pos[:, 2]
+        foot_xy = foot_pos[:, :2]
+        in_contact = foot_z < (self._foot_radius + 0.015)
+        first_contact = in_contact & (prev_air_time > 0.0)
+        rew_air_time = (
+            jp.sum(jp.clip(prev_air_time - 0.15, -0.1, 0.35) * first_contact.astype(jp.float32))
+            * is_moving
+        )
+        air_time = jp.where(in_contact, 0.0, prev_air_time + self.spec.policy_dt)
+
+        trot_diag_bonus = (
+            (in_contact[0] == in_contact[3])
+            & (in_contact[1] == in_contact[2])
+            & (in_contact[0] != in_contact[1])
+        ).astype(jp.float32) * is_moving
+
+        foot_vel_sq = jp.sum(jp.square((foot_xy - prev_foot_xy) / self.spec.policy_dt), axis=-1)
+        valid_slip = (~was_reset).astype(jp.float32)
+        feet_slip = (
+            jp.sum(jp.where(in_contact, jp.minimum(foot_vel_sq, 4.0), 0.0)) * valid_slip
+        )
+
         orientation_pen = jp.sum(jp.square(proj_g[:2]))
         height_pen = jp.square(data.qpos[2] - 0.28)
         z_vel_pen = jp.square(local_linvel[2])
         angvel_xy_pen = jp.sum(jp.square(local_angvel[:2]))
         torque_sq = jp.sum(jp.square(data.actuator_force[self._actuator_ids]))
         action_rate = jp.sum(jp.square(raw_action - prev_last_action))
-        pose_dev = jp.sum(jp.square(data.qpos[self._qpos_adrs] - self._default_q))
-        is_stand_cmd = jp.linalg.norm(cmd) < 0.05
-        pose_weight = jp.where(is_stand_cmd, 0.5, 0.05)
+        q_diff = data.qpos[self._qpos_adrs] - self._default_q
+        pose_dev_all = jp.sum(jp.square(q_diff))
+        pose_dev_hips = jp.sum(jp.square(q_diff[self._hip_indices]))
+        pose_pen = is_stand_cmd * (0.5 * pose_dev_all) + is_moving * (0.15 * pose_dev_hips)
+        stand_still_pen = 0.5 * jp.sum(jp.square(local_linvel[:2])) * is_stand_cmd
 
         has_nan = (
             jp.isnan(data.qpos).any()
@@ -249,23 +321,29 @@ class Go2LocomotionEnv(Env):
         # Let Brax EpisodeWrapper own episode_length truncation & value bootstrapping.
         done = jp.where(fallen | has_nan, 1.0, 0.0)
 
-        reward = (
-            1.5 * tracking_lin
-            + 0.75 * tracking_yaw
-            - 2.0 * orientation_pen
-            - 2.0 * height_pen
-            - 1.0 * z_vel_pen
+        raw_reward = (
+            3.0 * tracking_lin
+            + 1.5 * tracking_yaw
+            + 2.0 * rew_air_time
+            + 0.20 * trot_diag_bonus
+            - 0.15 * feet_slip
+            - 1.5 * orientation_pen
+            - 1.0 * height_pen
+            - 0.5 * z_vel_pen
             - 0.05 * angvel_xy_pen
             - 1e-4 * torque_sq
-            - 0.02 * action_rate
-            - pose_weight * pose_dev
-            - 5.0 * fallen.astype(jp.float32)
-        ) * self.spec.policy_dt
+            - 0.015 * action_rate
+            - pose_pen
+            - stand_still_pen
+        )
+        reward = jp.maximum(raw_reward, 0.0) * self.spec.policy_dt - jp.where(fallen, 2.0, 0.0)
 
         # Sanitize obs/reward/metrics so a single diverging env cannot poison PPO normalizer.
         obs = jp.where(has_nan, jp.zeros_like(obs), jp.clip(obs, -100.0, 100.0))
-        reward = jp.where(has_nan, jp.array(-5.0 * self.spec.policy_dt), reward)
+        reward = jp.where(has_nan, jp.array(-2.0), reward)
         raw_action_safe = jp.where(has_nan, jp.zeros_like(raw_action), raw_action)
+        air_time_safe = jp.where(has_nan, jp.zeros_like(air_time), air_time)
+        foot_xy_safe = jp.where(has_nan, prev_foot_xy, foot_xy)
 
         # Preserve wrapper-owned keys in state.info and state.metrics (Brax scan invariant).
         info = {
@@ -274,6 +352,11 @@ class Go2LocomotionEnv(Env):
             "cmd": cmd,
             "init_cmd": state.info["init_cmd"],
             "last_action": raw_action_safe,
+            "obs_history": obs,
+            "init_obs_history": state.info["init_obs_history"],
+            "air_time": air_time_safe,
+            "foot_xy": foot_xy_safe,
+            "init_foot_xy": state.info["init_foot_xy"],
             "step": step_idx,
         }
         metrics = {
@@ -282,6 +365,8 @@ class Go2LocomotionEnv(Env):
             "tracking_yaw": jp.nan_to_num(tracking_yaw, nan=0.0, posinf=0.0, neginf=0.0),
             "lin_vel_err": jp.nan_to_num(jp.sqrt(lin_err_sq), nan=0.0, posinf=0.0, neginf=0.0),
             "yaw_vel_err": jp.nan_to_num(jp.sqrt(yaw_err_sq), nan=0.0, posinf=0.0, neginf=0.0),
+            "forward_vel": jp.nan_to_num(local_linvel[0], nan=0.0, posinf=0.0, neginf=0.0),
+            "air_time_mean": jp.nan_to_num(jp.mean(air_time_safe), nan=0.0, posinf=0.0, neginf=0.0),
             "torque_sq": jp.nan_to_num(torque_sq, nan=0.0, posinf=0.0, neginf=0.0),
             "base_height": jp.nan_to_num(data.qpos[2], nan=0.0, posinf=0.0, neginf=0.0),
         }
@@ -365,18 +450,18 @@ def make_domain_randomization_fn(
 def train_go2_ppo(
     spec: TrainingSpec | None = None,
     *,
-    num_timesteps: int = 30_000_000,
-    num_envs: int = 2048,
+    num_timesteps: int = 35_000_000,
+    num_envs: int = 4096,
     seed: int = 0,
     progress_fn: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> tuple[Callable[..., Any], Any, dict[str, Any], Go2LocomotionEnv]:
     """Train Go2 locomotion PPO in MJX using exact ``TrainingSpec`` architecture."""
-    cfg = spec if spec is not None else TrainingSpec()
+    cfg = spec if spec is not None else TrainingSpec.trotting()
     env = Go2LocomotionEnv(cfg)
     network_factory = functools.partial(
         ppo_networks.make_ppo_networks,
         policy_hidden_layer_sizes=cfg.hidden_dims,
-        value_hidden_layer_sizes=(256, 256),
+        value_hidden_layer_sizes=(256, 256, 128),
         activation=linen.tanh,
     )
     randomization_fn = (
@@ -388,7 +473,7 @@ def train_go2_ppo(
     make_inference_fn, params, metrics = ppo_train.train(
         environment=env,
         num_timesteps=num_timesteps,
-        num_evals=6,
+        num_evals=8,
         num_eval_envs=128,
         deterministic_eval=True,
         reward_scaling=1.0,
@@ -404,7 +489,7 @@ def train_go2_ppo(
         clipping_epsilon=0.2,
         max_grad_norm=1.0,
         num_envs=num_envs,
-        batch_size=256,
+        batch_size=512,
         seed=seed,
         network_factory=network_factory,
         randomization_fn=randomization_fn,

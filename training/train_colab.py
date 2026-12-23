@@ -32,21 +32,29 @@ def main() -> None:
     from robot_dog.training_spec import TrainingSpec
     from training.go2_mjx_env import train_go2_ppo
 
+    profile = os.environ.get("GO2_PROFILE", "trot").strip().lower()
     enable_dr = os.environ.get("GO2_DR", "1").strip() not in ("0", "false", "False", "no")
-    num_timesteps = int(os.environ.get("GO2_TIMESTEPS", "30000000"))
-    num_envs = int(os.environ.get("GO2_NUM_ENVS", "2048"))
+    num_timesteps = int(os.environ.get("GO2_TIMESTEPS", "35000000"))
+    num_envs = int(os.environ.get("GO2_NUM_ENVS", "4096"))
     seed = int(os.environ.get("GO2_SEED", "0"))
-    tag = "dr" if enable_dr else "baseline"
+    if profile == "trot":
+        spec = TrainingSpec.trotting(enable_domain_randomization=enable_dr)
+        tag = "trot" if enable_dr else "trot_nodr"
+    elif profile == "v1":
+        spec = TrainingSpec(enable_domain_randomization=enable_dr)
+        tag = "dr" if enable_dr else "baseline"
+    else:
+        raise ValueError(f"Unsupported GO2_PROFILE={profile!r} (expected 'trot' or 'v1')")
 
     devices = jax.devices()
     print(f"JAX devices: {devices}", flush=True)
     if not any(d.platform == "gpu" for d in devices):
         print("WARNING: No GPU device detected; training on CPU will be slow!", flush=True)
 
-    spec = TrainingSpec(enable_domain_randomization=enable_dr)
     print(
-        f"Starting Go2 MJX PPO run | tag={tag} | steps={num_timesteps:,} | "
-        f"envs={num_envs} | seed={seed} | dr={enable_dr}",
+        f"Starting Go2 MJX PPO run | profile={profile} | tag={tag} | "
+        f"obs_dim={spec.obs_dim} (H={spec.obs_history_len}) | "
+        f"steps={num_timesteps:,} | envs={num_envs} | seed={seed} | dr={enable_dr}",
         flush=True,
     )
 
@@ -56,9 +64,11 @@ def main() -> None:
         elapsed = time.monotonic() - t0
         reward = float(metrics.get("eval/episode_reward", 0.0))
         lin_err = float(metrics.get("eval/episode_lin_vel_err", 0.0))
+        fwd_vel = float(metrics.get("eval/episode_forward_vel", 0.0))
         print(
             f"[{elapsed:6.1f}s] steps={num_steps:>10,} | "
-            f"reward={reward:8.2f} | lin_vel_err={lin_err:.3f} m/s",
+            f"reward={reward:8.2f} | lin_vel_err={lin_err:.3f} m/s | "
+            f"fwd_vel={fwd_vel:.3f} m/s",
             flush=True,
         )
 
@@ -88,7 +98,9 @@ def main() -> None:
             "train_wall_s": f"{wall_s:.1f}",
         },
     )
-    mean, std, layers = extract_brax_ppo_weights(normalizer_state, policy_params)
+    mean, std, layers = extract_brax_ppo_weights(
+        normalizer_state, policy_params, obs_dim=spec.obs_dim
+    )
     npz_path = save_mlp_checkpoint_npz(
         out_dir / f"go2_policy_{tag}.npz",
         mean,

@@ -88,15 +88,18 @@ def _resolve_policy(
     force_standing: bool,
     tmp_dir: Path,
 ) -> tuple[Path, bool]:
+    default_trot = MODELS_DIR / "go2_policy_trot.onnx"
     default_trained = MODELS_DIR / "go2_policy_dr.onnx"
     if force_standing:
         return export_standing_onnx(tmp_dir / "standing_fallback.onnx"), True
     if policy_arg is not None:
         return policy_arg, False
+    if default_trot.is_file():
+        return default_trot, False
     if default_trained.is_file():
         return default_trained, False
     print(
-        f"[run_sitl] No trained policy at {default_trained}; "
+        f"[run_sitl] No trained policy at {default_trot} or {default_trained}; "
         "using generated standing-pose fallback ONNX."
     )
     return export_standing_onnx(tmp_dir / "standing_fallback.onnx"), True
@@ -147,7 +150,8 @@ def main() -> None:
     )
     with tempfile.TemporaryDirectory() as tmp_dir:
         policy_path, is_fallback = _resolve_policy(args.policy, args.standing, Path(tmp_dir))
-        meta_gains = validate_onnx_metadata(OnnxPolicy(policy_path).metadata)
+        pol = OnnxPolicy(policy_path)
+        meta_gains = validate_onnx_metadata(pol.metadata, expected_obs_dim=pol.obs_dim)
         default_kp = 40.0 if is_fallback else meta_gains.get("kp", DEFAULT_KP)
         default_kd = 1.0 if is_fallback else meta_gains.get("kd", DEFAULT_KD)
         kp = default_kp if args.kp is None else args.kp

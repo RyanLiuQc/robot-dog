@@ -14,6 +14,7 @@ import numpy as np
 from robot_dog.config import (
     ACTION_DIM,
     DEFAULT_JOINT_ANGLES,
+    MAX_OBS_HISTORY_LEN,
     MAX_TILT_RAD,
     NUM_JOINTS,
     OBS_DIM,
@@ -64,6 +65,61 @@ class StateEstimate:
     tilt_rad: float
     is_fallen: bool
     obs: np.ndarray
+
+
+class ObsHistoryBuffer:
+    """Fixed-length newest-first observation history stack ``[t, t-1, ..., t-(H-1)]``."""
+
+    def __init__(self, history_len: int = 1, frame_dim: int = OBS_DIM) -> None:
+        if (
+            isinstance(history_len, bool)
+            or not isinstance(history_len, int)
+            or not (1 <= history_len <= MAX_OBS_HISTORY_LEN)
+        ):
+            raise ValueError(
+                f"history_len must be an int in [1, {MAX_OBS_HISTORY_LEN}], got {history_len!r}"
+            )
+        if isinstance(frame_dim, bool) or not isinstance(frame_dim, int) or frame_dim < 1:
+            raise ValueError(f"frame_dim must be an int >= 1, got {frame_dim!r}")
+        self._history_len = history_len
+        self._frame_dim = frame_dim
+        self._buffer: np.ndarray | None = None
+
+    @property
+    def history_len(self) -> int:
+        return self._history_len
+
+    @property
+    def frame_dim(self) -> int:
+        return self._frame_dim
+
+    @property
+    def total_dim(self) -> int:
+        return self._history_len * self._frame_dim
+
+    def reset(self) -> None:
+        self._buffer = None
+
+    def push(self, frame: np.ndarray) -> np.ndarray:
+        arr = np.asarray(frame, dtype=np.float32)
+        if arr.shape != (self._frame_dim,) or not np.all(np.isfinite(arr)):
+            raise ValueError(
+                f"frame must have shape ({self._frame_dim},) with finite values, "
+                f"got shape={arr.shape}"
+            )
+        if self._buffer is None:
+            self._buffer = np.tile(arr, self._history_len).astype(np.float32, copy=False)
+        elif self._history_len > 1:
+            self._buffer[self._frame_dim :] = self._buffer[: -self._frame_dim]
+            self._buffer[: self._frame_dim] = arr
+        else:
+            self._buffer = arr.copy()
+        return self._buffer.copy()
+
+    def current(self) -> np.ndarray | None:
+        if self._buffer is None:
+            return None
+        return self._buffer.copy()
 
 
 class StateEstimator:

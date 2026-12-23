@@ -18,7 +18,14 @@ from typing import Literal
 import numpy as np
 import onnxruntime as ort
 
-from robot_dog.config import ACTION_CLIP, ACTION_DIM, ACTION_SCALE, DEFAULT_JOINT_ANGLES, OBS_DIM
+from robot_dog.config import (
+    ACTION_CLIP,
+    ACTION_DIM,
+    ACTION_SCALE,
+    DEFAULT_JOINT_ANGLES,
+    MAX_OBS_HISTORY_LEN,
+    OBS_DIM,
+)
 
 _DEFAULT_Q = np.asarray(DEFAULT_JOINT_ANGLES, dtype=np.float64)
 ActivationKind = Literal["tanh", "relu", "elu"]
@@ -82,20 +89,39 @@ class OnnxPolicy:
         out_shape = outputs[0].shape
         valid_in_batch = in_shape[0] in (1, None) or isinstance(in_shape[0], str)
         valid_out_batch = out_shape[0] in (1, None) or isinstance(out_shape[0], str)
-        if len(in_shape) != 2 or not valid_in_batch or in_shape[1] != OBS_DIM:
+        in_dim = in_shape[1] if len(in_shape) == 2 else None
+        valid_in_dim = (
+            not isinstance(in_dim, bool)
+            and isinstance(in_dim, int)
+            and in_dim >= OBS_DIM
+            and in_dim % OBS_DIM == 0
+            and 1 <= (in_dim // OBS_DIM) <= MAX_OBS_HISTORY_LEN
+        )
+        if len(in_shape) != 2 or not valid_in_batch or not valid_in_dim:
             raise ValueError(
-                f"Expected input shape [1|dynamic, {OBS_DIM}], got {in_shape!r}"
+                f"Expected input shape [1|dynamic, k*{OBS_DIM}] with k in "
+                f"[1, {MAX_OBS_HISTORY_LEN}], got {in_shape!r}"
             )
         if len(out_shape) != 2 or not valid_out_batch or out_shape[1] != ACTION_DIM:
             raise ValueError(
                 f"Expected output shape [1|dynamic, {ACTION_DIM}], got {out_shape!r}"
             )
 
+        self._obs_dim = int(in_dim)
+        self._obs_history_len = self._obs_dim // OBS_DIM
         self._input_name = inputs[0].name
         self._output_name = outputs[0].name
         self._metadata = dict(self._session.get_modelmeta().custom_metadata_map)
         self._total_inferences = 0
         self._latencies_ms: deque[float] = deque(maxlen=30_000)
+
+    @property
+    def obs_dim(self) -> int:
+        return self._obs_dim
+
+    @property
+    def obs_history_len(self) -> int:
+        return self._obs_history_len
 
     @property
     def metadata(self) -> dict[str, str]:
@@ -110,12 +136,12 @@ class OnnxPolicy:
         return self._total_inferences
 
     def infer(self, obs: np.ndarray) -> np.ndarray:
-        """Run one forward pass on a ``(OBS_DIM,)`` observation -> clipped ``float32`` action."""
+        """Run one forward pass on a ``(obs_dim,)`` observation -> clipped ``float32`` action."""
         arr = np.asarray(obs, dtype=np.float32)
-        if arr.shape != (OBS_DIM,) or not np.all(np.isfinite(arr)):
-            raise ValueError(f"obs must be shape ({OBS_DIM},) finite")
+        if arr.shape != (self._obs_dim,) or not np.all(np.isfinite(arr)):
+            raise ValueError(f"obs must be shape ({self._obs_dim},) finite")
 
-        batch = arr.reshape(1, OBS_DIM)
+        batch = arr.reshape(1, self._obs_dim)
         t0 = time.perf_counter()
         raw_out = self._session.run([self._output_name], {self._input_name: batch})[0]
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -190,14 +216,28 @@ def export_mlp_to_onnx(
     initializers: list[onnx.TensorProto] = []
     nodes: list[onnx.NodeProto] = []
 
+    first_w = np.asarray(layers[0][0], dtype=np.float32)
+    if first_w.ndim != 2:
+        raise ValueError("Layer 0: expected 2D weight matrix")
+    in_dim = int(first_w.shape[0])
+    if (
+        in_dim < OBS_DIM
+        or in_dim % OBS_DIM != 0
+        or not (1 <= in_dim // OBS_DIM <= MAX_OBS_HISTORY_LEN)
+    ):
+        raise ValueError(
+            f"Layer 0 input dim ({in_dim}) must be k*{OBS_DIM} with k in "
+            f"[1, {MAX_OBS_HISTORY_LEN}]"
+        )
+
     current_name = "obs"
     if (obs_mean is None) != (obs_std is None):
         raise ValueError("obs_mean and obs_std must either both be provided or both be None")
     if obs_mean is not None and obs_std is not None:
         mean = np.asarray(obs_mean, dtype=np.float32)
         std = np.asarray(obs_std, dtype=np.float32)
-        if mean.shape != (OBS_DIM,) or std.shape != (OBS_DIM,):
-            raise ValueError(f"obs_mean and obs_std must have shape ({OBS_DIM},)")
+        if mean.shape != (in_dim,) or std.shape != (in_dim,):
+            raise ValueError(f"obs_mean and obs_std must have shape ({in_dim},)")
         if not (np.all(np.isfinite(mean)) and np.all(np.isfinite(std)) and np.all(std > 0.0)):
             raise ValueError("obs_mean must be finite and obs_std must be finite and > 0")
         initializers.append(numpy_helper.from_array(mean, name="obs_mean"))
@@ -206,7 +246,7 @@ def export_mlp_to_onnx(
         nodes.append(helper.make_node("Div", ["obs_centered", "obs_std"], ["obs_norm"]))
         current_name = "obs_norm"
 
-    expected_in = OBS_DIM
+    expected_in = in_dim
     act_op = {"tanh": "Tanh", "relu": "Relu", "elu": "Elu"}[activation]
     for idx, (w_raw, b_raw) in enumerate(layers):
         w = np.asarray(w_raw, dtype=np.float32)
@@ -256,7 +296,7 @@ def export_mlp_to_onnx(
     graph = helper.make_graph(
         nodes=nodes,
         name="go2_locomotion_mlp",
-        inputs=[helper.make_tensor_value_info("obs", TensorProto.FLOAT, [1, OBS_DIM])],
+        inputs=[helper.make_tensor_value_info("obs", TensorProto.FLOAT, [1, in_dim])],
         outputs=[helper.make_tensor_value_info("action", TensorProto.FLOAT, [1, ACTION_DIM])],
         initializer=initializers,
     )
@@ -280,6 +320,7 @@ def export_standing_onnx(
     path: Path | str,
     *,
     hidden_dims: tuple[int, ...] = (128, 128),
+    obs_history_len: int = 1,
     seed: int = 0,
 ) -> Path:
     """Export a realistic Go2-sized Tanh MLP whose final layer outputs exact zeros.
@@ -289,9 +330,18 @@ def export_standing_onnx(
     """
     if not hidden_dims or any(d <= 0 for d in hidden_dims):
         raise ValueError(f"hidden_dims must contain positive ints, got {hidden_dims!r}")
+    if (
+        isinstance(obs_history_len, bool)
+        or not isinstance(obs_history_len, int)
+        or not (1 <= obs_history_len <= MAX_OBS_HISTORY_LEN)
+    ):
+        raise ValueError(
+            f"obs_history_len must be an int in [1, {MAX_OBS_HISTORY_LEN}], "
+            f"got {obs_history_len!r}"
+        )
 
     rng = np.random.default_rng(seed)
-    dims = (OBS_DIM, *hidden_dims, ACTION_DIM)
+    dims = (OBS_DIM * obs_history_len, *hidden_dims, ACTION_DIM)
     layers: list[tuple[np.ndarray, np.ndarray]] = []
     for idx in range(len(dims) - 1):
         in_d, out_d = dims[idx], dims[idx + 1]

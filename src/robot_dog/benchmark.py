@@ -26,6 +26,7 @@ from robot_dog.config import (
     SIM_DT,
 )
 from robot_dog.estimator import (
+    ObsHistoryBuffer,
     StateEstimator,
     quat_to_projected_gravity,
     tilt_from_projected_gravity,
@@ -98,6 +99,7 @@ class BenchmarkReport:
 
     policy_path: str
     policy_label: str
+    obs_history_len: int
     domain_randomized: bool | None
     kp: float
     kd: float
@@ -142,6 +144,7 @@ def _run_episode(
     sensors = ProprioceptiveSensorSuite(model, noise=NoiseConfig(enabled=noise_enabled), seed=seed)
     delay = LatencyBuffer(delay_steps=sensor_delay_steps)
     estimator = StateEstimator(ema_alpha=1.0, max_tilt_rad=MAX_TILT_RAD)
+    obs_history = ObsHistoryBuffer(history_len=policy.obs_history_len)
     bank = ActuatorBank()
 
     kp_tuple = (float(kp),) * NUM_JOINTS
@@ -194,7 +197,8 @@ def _run_episode(
         est = estimator.update(delayed, cmd_vel, last_action)
 
         if tick % POLICY_DECIMATION == 0:
-            last_action = policy.infer(est.obs)
+            stacked_obs = obs_history.push(est.obs)
+            last_action = policy.infer(stacked_obs)
             target_pos = action_to_target_pos(last_action)
 
         motor_cmd = MotorCommand(
@@ -285,7 +289,7 @@ def evaluate_policy_robustness(
 
     path = Path(policy_path)
     policy = OnnxPolicy(path)
-    meta_gains = validate_onnx_metadata(policy.metadata)
+    meta_gains = validate_onnx_metadata(policy.metadata, expected_obs_dim=policy.obs_dim)
     eff_kp = meta_gains.get("kp", DEFAULT_KP) if kp is None else float(kp)
     eff_kd = meta_gains.get("kd", DEFAULT_KD) if kd is None else float(kd)
     dr_raw = policy.metadata.get("domain_randomized")
@@ -363,6 +367,7 @@ def evaluate_policy_robustness(
     return BenchmarkReport(
         policy_path=str(path),
         policy_label=label if label is not None else path.stem,
+        obs_history_len=policy.obs_history_len,
         domain_randomized=dr_flag,
         kp=eff_kp,
         kd=eff_kd,

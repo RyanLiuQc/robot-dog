@@ -103,6 +103,8 @@ ACTION_SCALE: float = 0.25
 
 # RL observation/action contract and onboard controller safety defaults
 OBS_DIM: int = 45  # 3 gyro + 3 proj_g + 3 cmd_vel + 12 q_rel + 12 dq + 12 last_action
+MAX_OBS_HISTORY_LEN: int = 16
+DEFAULT_TROT_HISTORY_LEN: int = 5
 ACTION_DIM: int = NUM_JOINTS
 ACTION_CLIP: float = 2.0  # ±2.0 * 0.25 = ±0.5 rad around DEFAULT_JOINT_ANGLES
 MAX_TILT_RAD: float = 1.05  # ~60 deg fall/safety cutoff

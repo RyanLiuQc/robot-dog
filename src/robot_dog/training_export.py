@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from robot_dog.config import ACTION_DIM, OBS_DIM
+from robot_dog.config import ACTION_DIM, MAX_OBS_HISTORY_LEN, OBS_DIM
 from robot_dog.policy import OnnxPolicy, export_mlp_to_onnx
 from robot_dog.training_spec import TrainingSpec, validate_onnx_metadata
 
@@ -26,7 +26,11 @@ def _layer_sort_key(name: str) -> tuple[int, str]:
     return (int(match.group(1)) if match else 10**9, name)
 
 
-def _extract_normalizer_stats(normalizer_state: Any) -> tuple[np.ndarray, np.ndarray]:
+def _extract_normalizer_stats(
+    normalizer_state: Any,
+    *,
+    expected_obs_dim: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     if isinstance(normalizer_state, Mapping):
         raw_mean = normalizer_state["mean"]
         raw_std = normalizer_state["std"]
@@ -36,9 +40,23 @@ def _extract_normalizer_stats(normalizer_state: Any) -> tuple[np.ndarray, np.nda
 
     mean = np.asarray(raw_mean, dtype=np.float32)
     std = np.asarray(raw_std, dtype=np.float32)
-    if mean.shape != (OBS_DIM,) or std.shape != (OBS_DIM,):
+    if mean.ndim != 1 or std.ndim != 1 or mean.shape != std.shape:
         raise ValueError(
-            f"Normalizer mean/std must have shape ({OBS_DIM},), got {mean.shape} / {std.shape}"
+            f"Normalizer mean/std must be matching 1D arrays, got {mean.shape} / {std.shape}"
+        )
+    obs_dim = int(mean.shape[0])
+    if (
+        obs_dim < OBS_DIM
+        or obs_dim % OBS_DIM != 0
+        or not (1 <= obs_dim // OBS_DIM <= MAX_OBS_HISTORY_LEN)
+    ):
+        raise ValueError(
+            f"Normalizer obs_dim ({obs_dim}) must be k*{OBS_DIM} with k in "
+            f"[1, {MAX_OBS_HISTORY_LEN}]"
+        )
+    if expected_obs_dim is not None and obs_dim != expected_obs_dim:
+        raise ValueError(
+            f"Normalizer obs_dim ({obs_dim}) != expected_obs_dim ({expected_obs_dim})"
         )
     if not (np.all(np.isfinite(mean)) and np.all(np.isfinite(std))):
         raise ValueError("Normalizer mean/std must be finite")
@@ -53,6 +71,7 @@ def extract_brax_ppo_weights(
     normalizer_state: Any,
     policy_params: Mapping[str, Any],
     *,
+    obs_dim: int | None = None,
     action_dim: int = ACTION_DIM,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
     """Extract ``(obs_mean, obs_std, [(W, b), ...])`` from Brax PPO params.
@@ -62,7 +81,9 @@ def extract_brax_ppo_weights(
     ``(loc, scale)`` distribution head (``2 * action_dim``) down to the
     deterministic ``loc`` slice (``action_dim``).
     """
-    obs_mean, obs_std = _extract_normalizer_stats(normalizer_state)
+    obs_mean, obs_std = _extract_normalizer_stats(
+        normalizer_state, expected_obs_dim=obs_dim
+    )
     inner = policy_params.get("params", policy_params)
     if not isinstance(inner, Mapping) or not inner:
         raise ValueError("policy_params must be a non-empty mapping of layer dicts")
@@ -82,6 +103,12 @@ def extract_brax_ppo_weights(
         if not (np.all(np.isfinite(kernel)) and np.all(np.isfinite(bias))):
             raise ValueError(f"Layer {name!r} contains non-finite weights")
         layers.append((kernel, bias))
+
+    if layers[0][0].shape[0] != obs_mean.shape[0]:
+        raise ValueError(
+            f"First layer input dim ({layers[0][0].shape[0]}) != "
+            f"normalizer obs_dim ({obs_mean.shape[0]})"
+        )
 
     last_w, last_b = layers[-1]
     if last_w.shape[1] == 2 * action_dim:
@@ -109,7 +136,7 @@ def export_brax_ppo_to_onnx(
     """Extract Brax PPO weights, export ``policy.onnx`` with metadata, and verify load."""
     cfg = spec if spec is not None else TrainingSpec()
     obs_mean, obs_std, layers = extract_brax_ppo_weights(
-        normalizer_state, policy_params, action_dim=cfg.action_dim
+        normalizer_state, policy_params, obs_dim=cfg.obs_dim, action_dim=cfg.action_dim
     )
     meta = cfg.to_onnx_metadata()
     if extra_metadata:
@@ -128,7 +155,7 @@ def export_brax_ppo_to_onnx(
     )
     # Fail fast if exported ONNX doesn't pass runtime contract validation.
     loaded = OnnxPolicy(out_path)
-    validate_onnx_metadata(loaded.metadata)
+    validate_onnx_metadata(loaded.metadata, expected_obs_dim=loaded.obs_dim)
     return out_path
 
 
@@ -190,7 +217,7 @@ def export_npz_to_onnx(
         metadata=meta,
     )
     loaded = OnnxPolicy(out_path)
-    validate_onnx_metadata(loaded.metadata)
+    validate_onnx_metadata(loaded.metadata, expected_obs_dim=loaded.obs_dim)
     return out_path
 
 
