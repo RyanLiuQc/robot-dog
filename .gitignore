@@ -6,4 +6,5 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 models/*.onnx
+models/*.npz
 .DS_Store
