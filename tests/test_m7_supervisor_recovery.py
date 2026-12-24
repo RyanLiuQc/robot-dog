@@ -231,8 +231,10 @@ def test_controller_dual_policy_handoff_and_estop_supremacy(tmp_path: Path) -> N
         c1 = ctrl.process_sensor(_make_sensor(1, quat=tilted), now=0.002)
         assert c1.enable is True
         assert ctrl.skill_state == SkillState.RECOVER
-        # First blend tick moves 1/10th toward recovery target (0.0 + 0.5*1.0 = 0.5).
-        assert c1.target_pos[0] == pytest.approx(DEFAULT_JOINT_ANGLES[0] + 0.05, abs=1e-4)
+        # First blend tick moves 1/10th toward recovery target (0.0 + RECOVERY_ACTION_SCALE*1.0).
+        assert c1.target_pos[0] == pytest.approx(
+            DEFAULT_JOINT_ANGLES[0] + 0.1 * RECOVERY_ACTION_SCALE, abs=1e-4
+        )
 
         # Recover upright for hold ticks -> transitions back to IDLE
         for i in range(15):

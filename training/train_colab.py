@@ -35,7 +35,7 @@ def main() -> None:
 
     profile = os.environ.get("GO2_PROFILE", "trot").strip().lower()
     enable_dr = os.environ.get("GO2_DR", "1").strip() not in ("0", "false", "False", "no")
-    default_steps = "20000000" if profile == "recover" else "32000000"
+    default_steps = "25000000" if profile == "recover" else "32000000"
     num_timesteps = int(os.environ.get("GO2_TIMESTEPS", default_steps))
     num_envs = int(os.environ.get("GO2_NUM_ENVS", "4096"))
     seed = int(os.environ.get("GO2_SEED", "0"))

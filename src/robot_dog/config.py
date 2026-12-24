@@ -108,7 +108,7 @@ DEFAULT_TROT_HISTORY_LEN: int = 5
 ACTION_DIM: int = NUM_JOINTS
 ACTION_CLIP: float = 2.0  # ±2.0 * 0.25 = ±0.5 rad around DEFAULT_JOINT_ANGLES
 # Fall-recovery ("get-up") skill contract and hierarchical supervisor timing
-RECOVERY_ACTION_SCALE: float = 0.5  # ±1.0 rad around DEFAULT_JOINT_ANGLES for full roll-over ROM
+RECOVERY_ACTION_SCALE: float = 0.85  # ±1.7 rad around DEFAULT_JOINT_ANGLES for full roll-over ROM
 RECOVERY_ACTION_CLIP: float = 2.0
 RECOVERY_UPRIGHT_TILT_RAD: float = 0.40  # ~23 deg upright exit threshold
 RECOVERY_MAX_GYRO_RAD_S: float = 1.5  # settled body angular velocity threshold

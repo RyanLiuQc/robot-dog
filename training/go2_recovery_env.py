@@ -130,14 +130,17 @@ class Go2RecoveryEnv(Env):
         mode = jax.random.uniform(r_mode, ())
         sign = jp.where(jax.random.uniform(r_sign, ()) < 0.5, -1.0, 1.0)
 
-        # 45% lateral side-fall, 45% supine upside-down, 10% collapsed prone.
-        side_roll = sign * jax.random.uniform(r_roll, (), minval=1.25, maxval=2.0)
-        supine_roll = jax.random.uniform(r_roll, (), minval=2.6, maxval=3.68)
-        prone_roll = jax.random.uniform(r_roll, (), minval=-0.6, maxval=0.6)
-        roll = jp.where(mode < 0.45, side_roll, jp.where(mode < 0.90, supine_roll, prone_roll))
+        # 50% lateral side-fall, 30% supine upside-down, 20% collapsed prone.
+        side_roll = sign * jax.random.uniform(r_roll, (), minval=1.15, maxval=1.85)
+        supine_roll = jax.random.uniform(r_roll, (), minval=2.5, maxval=3.78)
+        prone_roll = jax.random.uniform(r_roll, (), minval=-0.65, maxval=0.65)
+        roll = jp.where(mode < 0.50, side_roll, jp.where(mode < 0.80, supine_roll, prone_roll))
         pitch = jax.random.uniform(r_pitch, (), minval=-0.4, maxval=0.4)
         yaw = jax.random.uniform(r_yaw, (), minval=-math.pi, maxval=math.pi)
-        base_z = jax.random.uniform(r_z, (), minval=0.14, maxval=0.18)
+        side_z = jax.random.uniform(r_z, (), minval=0.18, maxval=0.22)
+        supine_z = jax.random.uniform(r_z, (), minval=0.16, maxval=0.20)
+        prone_z = jax.random.uniform(r_z, (), minval=0.14, maxval=0.18)
+        base_z = jp.where(mode < 0.50, side_z, jp.where(mode < 0.80, supine_z, prone_z))
 
         q_rand = self._default_q + jax.random.uniform(
             r_j, (self.spec.action_dim,), minval=-0.6, maxval=0.6
@@ -163,6 +166,8 @@ class Go2RecoveryEnv(Env):
             "last_action": last_action,
             "obs_history": obs,
             "init_obs_history": obs,
+            "upright_cos": -proj_g[2],
+            "init_upright_cos": -proj_g[2],
             "step": jp.array(0, dtype=jp.int32),
         }
         metrics = {
@@ -181,6 +186,9 @@ class Go2RecoveryEnv(Env):
         )
         prev_hist = jp.where(
             was_reset, state.info["init_obs_history"], state.info["obs_history"]
+        )
+        prev_upright_cos = jp.where(
+            was_reset, state.info["init_upright_cos"], state.info["upright_cos"]
         )
         rng, rng_obs = jax.random.split(state.info["rng"], 2)
         step_idx = prev_step + 1
@@ -216,13 +224,16 @@ class Go2RecoveryEnv(Env):
         upright_cos = -proj_g[2]
         tilt = jp.arccos(jp.clip(upright_cos, -1.0, 1.0))
 
-        # Smooth multi-stage get-up shaping: roll upright -> lift height -> settle into stand.
+        # Dead-zone-free multi-stage + potential-based shaping: roll upright -> lift -> settle.
         upright_progress = 0.5 * (1.0 + upright_cos)
-        upright_sharp = jp.exp(-jp.sum(jp.square(proj_g[:2])) / 0.15) * jp.where(
-            upright_cos > 0.3, 1.0, 0.0
+        delta_upright = jp.where(
+            was_reset, 0.0, jp.clip(upright_cos - prev_upright_cos, -0.2, 0.2)
+        )
+        upright_sharp = jp.exp(-jp.sum(jp.square(proj_g[:2])) / 0.25) * jp.where(
+            upright_cos > 0.2, 1.0, 0.0
         )
         upright_gate = jp.clip((upright_cos - 0.5) / 0.5, 0.0, 1.0)
-        height_rew = upright_gate * jp.exp(-jp.square(base_z - 0.28) / 0.01)
+        height_rew = upright_gate * jp.exp(-jp.square(base_z - 0.28) / 0.015)
         stand_gate = upright_gate * jp.clip((base_z - 0.18) / 0.10, 0.0, 1.0)
         pose_rew = stand_gate * jp.exp(-jp.sum(jp.square(q_rel)) / 1.5)
         settle_rew = stand_gate * jp.exp(-jp.sum(jp.square(data.qvel[:6])) / 0.5)
@@ -232,16 +243,17 @@ class Go2RecoveryEnv(Env):
         dq_pen = jp.sum(jp.square(dq)) * stand_gate
 
         raw_reward = (
-            2.0 * upright_progress
-            + 3.0 * upright_sharp
-            + 4.0 * height_rew
-            + 2.0 * pose_rew
-            + 1.5 * settle_rew
-            - 5e-5 * torque_sq
-            - 0.01 * action_rate
+            4.0 * upright_progress
+            + 25.0 * delta_upright
+            + 4.0 * upright_sharp
+            + 6.0 * height_rew
+            + 3.0 * pose_rew
+            + 2.0 * settle_rew
+            - 5e-6 * torque_sq
+            - 0.002 * action_rate
             - 0.02 * dq_pen
         )
-        reward = jp.maximum(raw_reward, 0.0) * self.spec.policy_dt
+        reward = raw_reward * self.spec.policy_dt
 
         has_nan = (
             jp.isnan(data.qpos).any()
@@ -254,6 +266,7 @@ class Go2RecoveryEnv(Env):
         obs = jp.where(has_nan, jp.zeros_like(obs), jp.clip(obs, -100.0, 100.0))
         reward = jp.where(has_nan, jp.array(-1.0), reward)
         raw_action_safe = jp.where(has_nan, jp.zeros_like(raw_action), raw_action)
+        upright_cos_safe = jp.where(has_nan, prev_upright_cos, upright_cos)
 
         is_recovered = ((tilt < RECOVERY_UPRIGHT_TILT_RAD) & (base_z > 0.21)).astype(jp.float32)
 
@@ -263,6 +276,8 @@ class Go2RecoveryEnv(Env):
             "last_action": raw_action_safe,
             "obs_history": obs,
             "init_obs_history": state.info["init_obs_history"],
+            "upright_cos": upright_cos_safe,
+            "init_upright_cos": state.info["init_upright_cos"],
             "step": step_idx,
         }
         metrics = {
@@ -285,7 +300,7 @@ class Go2RecoveryEnv(Env):
 def train_go2_recovery_ppo(
     spec: TrainingSpec | None = None,
     *,
-    num_timesteps: int = 20_000_000,
+    num_timesteps: int = 25_000_000,
     num_envs: int = 4096,
     num_evals: int = 7,
     seed: int = 0,
@@ -324,9 +339,9 @@ def train_go2_recovery_ppo(
         unroll_length=20,
         num_minibatches=32,
         num_updates_per_batch=4,
-        discounting=0.97,
+        discounting=0.98,
         learning_rate=3e-4,
-        entropy_cost=1e-2,
+        entropy_cost=2e-2,
         clipping_epsilon=0.2,
         max_grad_norm=1.0,
         num_envs=num_envs,

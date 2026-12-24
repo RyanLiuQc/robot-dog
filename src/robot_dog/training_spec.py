@@ -159,8 +159,8 @@ class TrainingSpec:
     def recovery(cls, *, enable_domain_randomization: bool = True) -> TrainingSpec:
         """Preset for V2 dedicated fall-recovery ('get-up') policy."""
         return cls(
-            kp=35.0,
-            kd=0.5,
+            kp=45.0,
+            kd=1.0,
             obs_history_len=DEFAULT_TROT_HISTORY_LEN,
             action_scale=RECOVERY_ACTION_SCALE,
             action_clip=RECOVERY_ACTION_CLIP,
