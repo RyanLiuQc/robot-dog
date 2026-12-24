@@ -140,12 +140,15 @@ class SkillSupervisor:
         )
         self._state = to_state
 
-    def reset(self) -> None:
+    def reset(self, now: float | None = None, reason: str = "reset") -> None:
         """Reset transient timers/streaks without clearing a latched emergency stop."""
         self._recover_start_time = None
         self._upright_streak = 0
         if not self._estop_latched:
-            self._state = SkillState.IDLE
+            if now is not None and self._state != SkillState.IDLE:
+                self._transition(now, SkillState.IDLE, reason)
+            else:
+                self._state = SkillState.IDLE
 
     def clear_estop(self, now: float = 0.0) -> None:
         """Explicitly clear latched e-stop and transition ``ESTOP -> IDLE``."""
@@ -188,8 +191,8 @@ class SkillSupervisor:
         if self._state == SkillState.ESTOP:
             if self._estop_latched:
                 return self._state, False
-            # Non-latched tilt fault (no recovery policy mode): re-arm once upright.
-            if not is_fallen:
+            # Non-latched tilt fault (no recovery policy mode): symmetric exit check.
+            if (not is_fallen) and (tilt_rad <= self.config.fall_tilt_rad):
                 target = self._desired_loco_state(cmd_vel)
                 self._transition(now, target, "tilt_recovered")
                 return self._state, True

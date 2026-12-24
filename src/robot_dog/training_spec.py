@@ -208,6 +208,15 @@ def validate_onnx_metadata(
     Returns parsed ``{"kp": ..., "kd": ...}`` when present. Legacy policies
     without any contract metadata return an empty dict.
     """
+    if "skill" in metadata:
+        raw_skill = metadata["skill"]
+        if raw_skill not in VALID_SKILLS:
+            raise ValueError(f"ONNX skill must be one of {VALID_SKILLS}, got {raw_skill!r}")
+        if expected_skill is not None and raw_skill != expected_skill:
+            raise ValueError(
+                f"ONNX metadata skill={raw_skill!r} != expected_skill={expected_skill!r}"
+            )
+
     if not any(key in metadata for key in _METADATA_KEYS_REQUIRED):
         if expected_skill is not None and expected_skill != "locomotion":
             raise ValueError(
@@ -220,12 +229,6 @@ def validate_onnx_metadata(
         raise ValueError(f"Incomplete ONNX metadata (missing {missing})")
 
     skill = metadata.get("skill", "locomotion")
-    if skill not in VALID_SKILLS:
-        raise ValueError(f"ONNX skill must be one of {VALID_SKILLS}, got {skill!r}")
-    if expected_skill is not None and skill != expected_skill:
-        raise ValueError(
-            f"ONNX metadata skill={skill!r} != expected_skill={expected_skill!r}"
-        )
 
     if "obs_history_len" in metadata:
         hist_len = _parse_strict_int("obs_history_len", metadata["obs_history_len"])

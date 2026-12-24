@@ -148,12 +148,29 @@ def test_skill_supervisor_v1_non_recovery_mode_compatibility() -> None:
     assert (s, sw) == (SkillState.ESTOP, False)
     assert fsm.estop_latched is False
 
+    # Non-latched tilt fault stays in ESTOP if tilt_rad is still above fall_tilt_rad.
+    s, sw = fsm.update(
+        now=0.15, tilt_rad=1.2, gyro_norm=0.0, is_fallen=False,
+        cmd_vel=(0.0, 0.0, 0.0), emergency_stop=False,
+    )
+    assert (s, sw) == (SkillState.ESTOP, False)
+
     # Non-latched tilt fault re-arms automatically once upright.
     s, sw = fsm.update(
         now=0.2, tilt_rad=0.1, gyro_norm=0.0, is_fallen=False,
         cmd_vel=(0.0, 0.0, 0.0), emergency_stop=False,
     )
     assert (s, sw) == (SkillState.IDLE, True)
+
+    # reset(now=...) records a transition entry when leaving non-IDLE state.
+    fsm.update(
+        now=0.3, tilt_rad=0.1, gyro_norm=0.0, is_fallen=False,
+        cmd_vel=(0.4, 0.0, 0.0), emergency_stop=False,
+    )
+    assert fsm.state == SkillState.TROT
+    fsm.reset(now=0.4, reason="sensor_timeout")
+    assert fsm.state == SkillState.IDLE
+    assert fsm.transitions[-1].reason == "sensor_timeout"
 
 
 def test_target_smoother_linear_blend_and_zero_ticks() -> None:
@@ -189,11 +206,15 @@ def test_recovery_training_spec_and_policy_metadata_isolation(tmp_path: Path) ->
     assert rec_pol.skill == "recover"
     assert rec_pol.action_scale == pytest.approx(RECOVERY_ACTION_SCALE)
 
-    # Mismatched skill rejection
+    # Mismatched skill rejection (including partial metadata with only 'skill')
     with pytest.raises(ValueError, match="expected_skill"):
         validate_onnx_metadata(trot_pol.metadata, expected_skill="recover")
     with pytest.raises(ValueError, match="expected_skill"):
         validate_onnx_metadata(rec_pol.metadata, expected_skill="locomotion")
+    with pytest.raises(ValueError, match="expected_skill"):
+        validate_onnx_metadata({"skill": "recover"}, expected_skill="locomotion")
+    with pytest.raises(ValueError, match="ONNX skill"):
+        validate_onnx_metadata({"skill": "bogus"}, expected_skill="locomotion")
 
     # action_to_target_pos applies recovery scale properly
     ones = np.ones(ACTION_DIM, dtype=np.float32)
@@ -250,6 +271,33 @@ def test_controller_dual_policy_handoff_and_estop_supremacy(tmp_path: Path) -> N
         c_estop = ctrl.process_sensor(_make_sensor(21, quat=tilted), now=0.042)
         assert c_estop.enable is False
         assert ctrl.skill_state == SkillState.ESTOP
+
+
+def test_controller_mid_blend_reswitch_uses_last_published_target(tmp_path: Path) -> None:
+    trot_path = _export_const_policy(tmp_path / "trot.onnx", TrainingSpec.trotting(), 0.0)
+    rec_path = _export_const_policy(tmp_path / "rec.onnx", TrainingSpec.recovery(), 1.0)
+    ep = ZmqEndpoints.from_ports(17575, 17576, 17577, 17578, 17579)
+    cfg = ControllerConfig(
+        policy_path=trot_path,
+        recover_policy_path=rec_path,
+        endpoints=ep,
+        recover_hold_ticks=2,
+        handoff_duration_s=0.02,  # 10 ticks at 500 Hz
+    )
+    tilted = (0.70710678, 0.70710678, 0.0, 0.0)
+    with OnboardController(cfg) as ctrl:
+        ctrl.process_sensor(_make_sensor(0), now=0.0)
+        # Enter RECOVER (10-tick blend from default toward default+0.85)
+        c1 = ctrl.process_sensor(_make_sensor(1, quat=tilted), now=0.002)
+        # Recover after 2 upright ticks -> enters IDLE mid-blend toward default
+        ctrl.process_sensor(_make_sensor(2), now=0.004)
+        c_back = ctrl.process_sensor(_make_sensor(3), now=0.006)
+        assert ctrl.skill_state == SkillState.IDLE
+        # Re-fall immediately on next tick (still mid-blend!); must blend smoothly from c_back.
+        c_refall = ctrl.process_sensor(_make_sensor(4, quat=tilted), now=0.008)
+        assert ctrl.skill_state == SkillState.RECOVER
+        assert abs(c_refall.target_pos[0] - c_back.target_pos[0]) < 0.12
+        assert c1.enable is True
 
 
 def test_recovery_env_contracts_and_benchmark_smoke(tmp_path: Path) -> None:

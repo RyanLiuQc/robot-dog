@@ -110,11 +110,15 @@ def _resolve_policy(
 def _resolve_recover_policy(
     recover_arg: Path | None,
     no_recover: bool,
+    *,
+    is_fallback: bool,
 ) -> Path | None:
     if no_recover:
         return None
     if recover_arg is not None:
         return recover_arg
+    if is_fallback:
+        return None
     default_rec = MODELS_DIR / "go2_policy_recover.onnx"
     return default_rec if default_rec.is_file() else None
 
@@ -171,11 +175,18 @@ def main() -> None:
     )
     with tempfile.TemporaryDirectory() as tmp_dir:
         policy_path, is_fallback = _resolve_policy(args.policy, args.standing, Path(tmp_dir))
-        recover_path = _resolve_recover_policy(args.recover_policy, args.no_recover)
+        recover_path = _resolve_recover_policy(
+            args.recover_policy, args.no_recover, is_fallback=is_fallback
+        )
         pol = OnnxPolicy(policy_path)
         meta_gains = validate_onnx_metadata(
             pol.metadata, expected_obs_dim=pol.obs_dim, expected_skill="locomotion"
         )
+        if recover_path is not None:
+            rec_pol = OnnxPolicy(recover_path)
+            validate_onnx_metadata(
+                rec_pol.metadata, expected_obs_dim=rec_pol.obs_dim, expected_skill="recover"
+            )
         default_kp = 40.0 if is_fallback else meta_gains.get("kp", DEFAULT_KP)
         default_kd = 1.0 if is_fallback else meta_gains.get("kd", DEFAULT_KD)
         kp = default_kp if args.kp is None else args.kp

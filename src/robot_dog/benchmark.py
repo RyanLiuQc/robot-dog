@@ -525,6 +525,8 @@ def _run_recovery_episode(
     last_action = np.zeros(ACTION_DIM, dtype=np.float32)
     target_pos = DEFAULT_JOINT_ANGLES
     active_kp, active_kd = float(trot_kp), float(trot_kd)
+    last_out_target = DEFAULT_JOINT_ANGLES
+    last_out_kp, last_out_kd = float(trot_kp), float(trot_kd)
     zero_ff = (0.0,) * NUM_JOINTS
     cmd_vel = (scenario.cmd_vx, 0.0, 0.0)
     force_policy = True
@@ -532,6 +534,7 @@ def _run_recovery_episode(
     max_handoff_jump = 0.0
     handoff_monitor_left = 0
     time_to_feet_s: float | None = None
+    diverged = False
 
     total_ticks = max(1, round(scenario.episode_s / CONTROL_DT))
     for tick in range(total_ticks):
@@ -553,27 +556,31 @@ def _run_recovery_episode(
         safe = new_skill != SkillState.ESTOP
 
         if switched:
-            smoother.start_blend(target_pos, active_kp, active_kd)
+            smoother.start_blend(last_out_target, last_out_kp, last_out_kd)
             handoff_monitor_left = max(1, handoff_ticks)
             last_action = np.zeros(ACTION_DIM, dtype=np.float32)
             force_policy = True
+            active_obs = est.obs.copy()
+            active_obs[9 + 2 * NUM_JOINTS :] = 0.0
             if new_skill == SkillState.RECOVER:
                 rec_hist.reset()
                 active_kp, active_kd = float(rec_kp), float(rec_kd)
-                est = estimator.update(delayed, (0.0, 0.0, 0.0), last_action)
+                active_obs[6:9] = (0.0, 0.0, 0.0)
             else:
                 trot_hist.reset()
                 active_kp, active_kd = float(trot_kp), float(trot_kd)
-                est = estimator.update(delayed, cmd_vel, last_action)
+                active_obs[6:9] = cmd_vel
                 if time_to_feet_s is None and supervisor.recovery_successes >= 1:
                     time_to_feet_s = now
+        else:
+            active_obs = est.obs
 
         if safe and (force_policy or tick % POLICY_DECIMATION == 0):
             if new_skill == SkillState.RECOVER:
                 pol, hist = recover_policy, rec_hist
             else:
                 pol, hist = trot_policy, trot_hist
-            stacked = hist.push(est.obs)
+            stacked = hist.push(active_obs)
             last_action = pol.infer(stacked)
             target_pos = action_to_target_pos(
                 last_action, action_scale=pol.action_scale, action_clip=pol.action_clip
@@ -584,6 +591,8 @@ def _run_recovery_episode(
             out_target, out_kp, out_kd = smoother.apply(target_pos, active_kp, active_kd)
         else:
             out_target, out_kp, out_kd = target_pos, active_kp, active_kd
+        last_out_target = out_target
+        last_out_kp, last_out_kd = out_kp, out_kd
 
         motor_cmd = MotorCommand(
             seq=tick,
@@ -602,14 +611,26 @@ def _run_recovery_episode(
             mujoco.mj_step(model, data)
 
         if handoff_monitor_left > 0:
-            if prev_torques is not None:
+            if prev_torques is not None and np.all(np.isfinite(torques)):
                 jump = float(np.max(np.abs(torques - prev_torques)))
-                max_handoff_jump = max(max_handoff_jump, jump)
+                if math.isfinite(jump):
+                    max_handoff_jump = max(max_handoff_jump, jump)
             handoff_monitor_left -= 1
-        prev_torques = torques.copy()
+        if np.all(np.isfinite(torques)):
+            prev_torques = torques.copy()
 
         if not (np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))):
+            diverged = True
             break
+
+    if diverged:
+        return {
+            "recovered": False,
+            "time_to_feet_s": None,
+            "max_handoff_jump_nm": max_handoff_jump if math.isfinite(max_handoff_jump) else 0.0,
+            "sat_rate": bank.saturation_rate if math.isfinite(bank.saturation_rate) else 0.0,
+            "final_z": 0.0,
+        }
 
     quat = tuple(float(v) for v in data.qpos[3:7])
     final_tilt = tilt_from_projected_gravity(quat_to_projected_gravity(quat))  # type: ignore[arg-type]

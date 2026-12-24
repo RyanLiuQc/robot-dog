@@ -111,19 +111,20 @@ class Go2RecoveryEnv(Env):
     ) -> tuple[jax.Array, jax.Array]:
         q_base = data.qpos[3:7]
         gyro = data.qvel[3:6]
-        proj_g = _quat_to_projected_gravity(q_base)
+        true_proj_g = _quat_to_projected_gravity(q_base)
+        proj_g_obs = true_proj_g
         q_rel = data.qpos[self._qpos_adrs] - self._default_q
         dq = data.qvel[self._dof_adrs]
 
         if self.spec.enable_domain_randomization:
             r1, r2, r3, r4 = jax.random.split(rng, 4)
             gyro = gyro + jax.random.normal(r1, gyro.shape) * 0.02
-            proj_g = proj_g + jax.random.normal(r2, proj_g.shape) * 0.01
+            proj_g_obs = proj_g_obs + jax.random.normal(r2, proj_g_obs.shape) * 0.01
             q_rel = q_rel + jax.random.normal(r3, q_rel.shape) * 0.005
             dq = dq + jax.random.normal(r4, dq.shape) * 0.05
 
-        obs = jp.concatenate([gyro, proj_g, self._zero_cmd, q_rel, dq, last_action])
-        return obs, proj_g
+        obs = jp.concatenate([gyro, proj_g_obs, self._zero_cmd, q_rel, dq, last_action])
+        return obs, true_proj_g
 
     def reset(self, rng: jax.Array) -> State:
         rng, r_mode, r_sign, r_roll, r_pitch, r_yaw, r_z, r_j, r_obs = jax.random.split(rng, 9)
@@ -261,6 +262,10 @@ class Go2RecoveryEnv(Env):
             | jp.isnan(obs).any()
             | jp.isinf(data.qpos).any()
             | jp.isinf(data.qvel).any()
+            | jp.isinf(obs).any()
+            | (~jp.isfinite(reward))
+            | (~jp.all(jp.isfinite(data.actuator_force)))
+            | (~jp.all(jp.isfinite(raw_action)))
         )
         done = jp.where(has_nan, 1.0, 0.0)
         obs = jp.where(has_nan, jp.zeros_like(obs), jp.clip(obs, -100.0, 100.0))

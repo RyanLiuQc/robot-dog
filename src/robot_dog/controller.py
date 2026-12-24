@@ -209,6 +209,9 @@ class OnboardController:
 
         self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
         self._target_pos: tuple[float, ...] = DEFAULT_JOINT_ANGLES
+        self._last_out_target: tuple[float, ...] = DEFAULT_JOINT_ANGLES
+        self._last_out_kp: float = float(config.kp)
+        self._last_out_kd: float = float(config.kd)
 
         self._cmd_vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._emergency_stop = False
@@ -295,6 +298,9 @@ class OnboardController:
         self._active_kd = float(self.config.kd)
         self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
         self._target_pos = DEFAULT_JOINT_ANGLES
+        self._last_out_target = DEFAULT_JOINT_ANGLES
+        self._last_out_kp = float(self.config.kp)
+        self._last_out_kd = float(self.config.kd)
         self._force_policy_tick = True
 
     def _validate_clock(self, now: float | None) -> float:
@@ -311,7 +317,7 @@ class OnboardController:
             and (clock - self._last_sensor_time) > self.config.sensor_timeout_s
         ):
             self._sensor_timed_out = True
-            self.supervisor.reset()
+            self.supervisor.reset(now=clock, reason="sensor_timeout")
             self._reset_policy_state()
             self._record_safety_state(False)
             return self._publish_motor_command(now=clock, enable=False)
@@ -412,22 +418,33 @@ class OnboardController:
 
         if policy_switched:
             if new_skill == SkillState.RECOVER:
-                self._smoother.start_blend(self._target_pos, self._active_kp, self._active_kd)
+                self._smoother.start_blend(
+                    self._last_out_target, self._last_out_kp, self._last_out_kd
+                )
                 if self._recover_obs_history is not None:
                     self._recover_obs_history.reset()
                 self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
                 self._active_kp = self._recover_kp
                 self._active_kd = self._recover_kd
                 self._force_policy_tick = True
-                estimate = self.estimator.update(sensor, (0.0, 0.0, 0.0), self._last_action)
+                # Rebuild obs in-place without re-stepping the EMA filter on the same sample.
+                rebuilt_obs = estimate.obs.copy()
+                rebuilt_obs[6:9] = (0.0, 0.0, 0.0)
+                rebuilt_obs[9 + 2 * NUM_JOINTS :] = 0.0
+                active_obs = rebuilt_obs
             elif prev_skill == SkillState.RECOVER:
-                self._smoother.start_blend(self._target_pos, self._active_kp, self._active_kd)
+                self._smoother.start_blend(
+                    self._last_out_target, self._last_out_kp, self._last_out_kd
+                )
                 self._obs_history.reset()
                 self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
                 self._active_kp = float(self.config.kp)
                 self._active_kd = float(self.config.kd)
                 self._force_policy_tick = True
-                estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
+                rebuilt_obs = estimate.obs.copy()
+                rebuilt_obs[6:9] = self._cmd_vel
+                rebuilt_obs[9 + 2 * NUM_JOINTS :] = 0.0
+                active_obs = rebuilt_obs
             else:
                 # Re-arming from non-latched tilt ESTOP: clear stale estimator/action/history.
                 self.estimator.reset()
@@ -439,6 +456,9 @@ class OnboardController:
                 self._active_kd = float(self.config.kd)
                 self._force_policy_tick = True
                 estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
+                active_obs = estimate.obs
+        else:
+            active_obs = estimate.obs
 
         run_policy = safe and (
             self._force_policy_tick
@@ -452,7 +472,7 @@ class OnboardController:
             else:
                 active_policy = self.policy
                 active_history = self._obs_history
-            stacked_obs = active_history.push(estimate.obs)
+            stacked_obs = active_history.push(active_obs)
             action = active_policy.infer(stacked_obs)
             self._last_action = action
             self._target_pos = action_to_target_pos(
@@ -469,6 +489,10 @@ class OnboardController:
             )
         else:
             out_target, out_kp, out_kd = self._target_pos, self._active_kp, self._active_kd
+
+        self._last_out_target = out_target
+        self._last_out_kp = out_kp
+        self._last_out_kd = out_kd
 
         cmd = self._publish_motor_command(
             now=clock,

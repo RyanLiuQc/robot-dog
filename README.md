@@ -56,7 +56,7 @@ Run tests and linting:
 
 ## Live 3D Demo (3-Process SITL on macOS)
 
-Uses `models/go2_policy_trot.onnx` automatically if present (falling back to `models/go2_policy_dr.onnx`, then a generated standing ONNX policy).
+Uses `models/go2_policy_trot.onnx` (plus `models/go2_policy_recover.onnx` when present for autonomous fall recovery) automatically. Falls back to `models/go2_policy_dr.onnx`, then a generated standing ONNX policy.
 
 ```bash
 # Terminal 1: Launch Plant (3D viewer) + Onboard Controller processes
@@ -121,6 +121,18 @@ V2 (`go2_policy_trot.onnx`) uses a **5-frame proprioceptive history stack** (`ob
 
 Minimum slippery friction survived in ladder sweep: **`μ = 0.10`** for both policies (`kp=35.0, kd=0.5`, V2 ONNX mean/P99 `0.018 / 0.064 ms`, V1 ONNX mean/P99 `0.010 / 0.044 ms`).
 
+### Fall-Recovery & Skill Supervisor Benchmark (`SkillSupervisor` + `go2_policy_recover.onnx`, 5 seeds)
+
+Dedicated 5-frame recovery policy (`RECOVERY_ACTION_SCALE=0.85`, `kp=45.0, kd=1.0`, `25.6M` steps DR on Colab T4, `39.2 min`, `Max |JAX - ONNX| = 0.000001`) handed off via a `200 ms` linear target/gain blender inside `OnboardController`. Run with `.venv/bin/python scripts/bench_recovery.py --seeds 5`.
+
+| Scenario | Recovery % | Mean Time-to-Feet | Handoff Torque Jump | Sat % | Final Height |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| side_fall (`±95°`) | **100%** | **1.06 s** | 6.03 Nm | 0.2% | 0.254 m |
+| side_fall_ice (`±95°`, `μ=0.35`) | **100%** | **0.87 s** | 6.31 Nm | 0.2% | 0.254 m |
+| upside_down (`±175°`) | 0% | n/a | 9.09 Nm | 0.0% | 0.078 m |
+
+*Note: full supine (`±175°`) self-righting remains a future training curriculum target; side-falls on both dry ground and slippery ice recover reliably and blend smoothly back into trotting.*
+
 ## Roadmap
 
 - [x] **M1:** Repository scaffold, Unitree Go2 Menagerie assets, shared config, and typed ZeroMQ contracts (`Plant` <-> `Controller` <-> `Operator`).
@@ -129,7 +141,7 @@ Minimum slippery friction survived in ladder sweep: **`μ = 0.10`** for both pol
 - [x] **M4:** Google Colab T4 MuJoCo MJX (JAX) PPO training env, CLI & notebook with domain randomization and verified ONNX export.
 - [x] **M5:** Operator Console (20 Hz steering, live shove/ice triggers, telemetry HUD & CSV logger), unified 3-process launcher, and reproducible robustness benchmark suite.
 - [x] **M6:** Agile history-conditioned trotting policy (5-frame obs history, Colab T4 MJX reward overhaul, `go2_policy_trot.onnx` verified at `0.132 m/s` flat `vx RMSE`, 100% survival, `Max |JAX - ONNX| = 0.000002`).
-- [ ] **M7:** Hierarchical Skill Supervisor FSM (`IDLE ↔ TROT ↔ RECOVER ↔ ESTOP`) + dedicated Colab T4 fall-recovery (`get-up`) ONNX policy.
+- [x] **M7:** Hierarchical Skill Supervisor FSM (`IDLE ↔ TROT ↔ RECOVER ↔ ESTOP`) + dedicated Colab T4 fall-recovery (`get-up`) ONNX policy (`100%` side-fall recovery in `0.87–1.06 s`, smooth `200 ms` handoff).
 - [ ] **M8:** Autonomous `Navigator` 4th ZMQ process (simulated 2D LiDAR + noisy pose, local occupancy grid, `A*` + `DWA` obstacle avoidance).
 - [ ] **M9:** Zero-drop ZMQ Flight Recorder (`.jsonl.gz` bags), deterministic offline replay harness, and automated HTML/PNG mission scorecard generator.
 
