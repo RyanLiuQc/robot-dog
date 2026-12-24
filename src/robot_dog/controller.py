@@ -222,6 +222,7 @@ class OnboardController:
         self._last_vel_time: float | None = None
         self._last_nav_seq: int | None = None
         self._last_nav_time: float | None = None
+        self._last_nav_timestamp: float | None = None
 
         self._last_sensor_seq: int | None = None
         self._last_sensor_time: float | None = None
@@ -377,14 +378,16 @@ class OnboardController:
                     self._last_nav_time is None
                     or (now - self._last_nav_time) > self.config.operator_timeout_s
                 )
-                if (
-                    self._last_nav_seq is None
-                    or nav_stale
-                    or nav_cmd.seq > self._last_nav_seq
-                ):
+                is_newer_seq = self._last_nav_seq is None or nav_cmd.seq > self._last_nav_seq
+                is_newer_ts = (
+                    self._last_nav_timestamp is None
+                    or nav_cmd.timestamp > self._last_nav_timestamp
+                )
+                if is_newer_seq or (nav_stale and is_newer_ts):
                     self._nav_cmd_vel = (nav_cmd.vx, nav_cmd.vy, nav_cmd.yaw_rate)
                     self._last_nav_seq = nav_cmd.seq
                     self._last_nav_time = now
+                    self._last_nav_timestamp = nav_cmd.timestamp
                 else:
                     self._dropped_velocity_packets += 1
             except ValueError:

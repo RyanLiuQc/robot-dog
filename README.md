@@ -74,6 +74,12 @@ Or run the self-contained scripted showcase (stand → forward → shove → ice
 .venv/bin/mjpython scripts/run_sitl.py --scripted --terrain rough
 ```
 
+Or launch the **4-process autonomous LiDAR obstacle-avoidance demo** (`Plant` + `Controller` + `Navigator` over ZeroMQ):
+
+```bash
+.venv/bin/mjpython scripts/run_sitl.py --terrain obstacles --navigate --goal 5.0 0.0
+```
+
 ## Cloud GPU Training (Colab T4 + MJX)
 
 Train with `google-colab-cli` (see `training/train_colab.py`) or open `training/train_go2_mjx.ipynb` in Google Colab with a **T4 GPU** runtime:
@@ -133,6 +139,19 @@ Dedicated 5-frame recovery policy (`RECOVERY_ACTION_SCALE=0.85`, `kp=45.0, kd=1.
 
 *Note: full supine (`±175°`) self-righting remains a future training curriculum target; side-falls on both dry ground and slippery ice recover reliably and blend smoothly back into trotting.*
 
+### Autonomous LiDAR Navigation Benchmark (4-Process `A*` + `DWA` + Go2 Policies, 5 seeds)
+
+Evaluates closed-loop simulated 2D LiDAR (`72` rays, `15 Hz`, static world geoms only) → log-odds occupancy grid → `A*` + vectorized `DWA` driving the real `go2_policy_trot.onnx` + `go2_policy_recover.onnx` stack across procedural obstacle courses (`scene_obstacles.xml`). Run with `.venv/bin/python scripts/bench_navigation.py --seeds 5`.
+
+| Metric | Result |
+| :--- | :---: |
+| Goal Completion (`5` seeds) | **100%** |
+| Zero-Collision Rate | **100%** |
+| Survival Rate | **100%** |
+| Mean Time-to-Goal | **9.00 s** |
+| Path Efficiency (`straight / actual`) | **0.95** |
+| Planner Latency (P50 / P99) | **2.07 / 7.45 ms** |
+
 ## Roadmap
 
 - [x] **M1:** Repository scaffold, Unitree Go2 Menagerie assets, shared config, and typed ZeroMQ contracts (`Plant` <-> `Controller` <-> `Operator`).
@@ -142,7 +161,7 @@ Dedicated 5-frame recovery policy (`RECOVERY_ACTION_SCALE=0.85`, `kp=45.0, kd=1.
 - [x] **M5:** Operator Console (20 Hz steering, live shove/ice triggers, telemetry HUD & CSV logger), unified 3-process launcher, and reproducible robustness benchmark suite.
 - [x] **M6:** Agile history-conditioned trotting policy (5-frame obs history, Colab T4 MJX reward overhaul, `go2_policy_trot.onnx` verified at `0.132 m/s` flat `vx RMSE`, 100% survival, `Max |JAX - ONNX| = 0.000002`).
 - [x] **M7:** Hierarchical Skill Supervisor FSM (`IDLE ↔ TROT ↔ RECOVER ↔ ESTOP`) + dedicated Colab T4 fall-recovery (`get-up`) ONNX policy (`100%` side-fall recovery in `0.87–1.06 s`, smooth `200 ms` handoff).
-- [ ] **M8:** Autonomous `Navigator` 4th ZMQ process (simulated 2D LiDAR + noisy pose, local occupancy grid, `A*` + `DWA` obstacle avoidance).
+- [x] **M8:** Autonomous `Navigator` 4th ZMQ process (simulated 2D LiDAR + noisy pose, local occupancy grid, `A*` + `DWA` obstacle avoidance; `100%` goal completion & `100%` zero-collision across 5 seeds).
 - [ ] **M9:** Zero-drop ZMQ Flight Recorder (`.jsonl.gz` bags), deterministic offline replay harness, and automated HTML/PNG mission scorecard generator.
 
 ## Attribution

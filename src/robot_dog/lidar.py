@@ -74,6 +74,8 @@ class LidarSensorSuite:
         self._vec = np.zeros(3, dtype=np.float64)
         self._geom_id = np.zeros(1, dtype=np.int32)
         self._rot = np.zeros(9, dtype=np.float64)
+        # Only raycast scene groups 0/1 (excludes Go2 visual group 2 & collision group 3).
+        self._geomgroup = np.array([1, 1, 0, 0, 0, 0], dtype=np.uint8)
 
     def read(
         self,
@@ -101,18 +103,20 @@ class LidarSensorSuite:
             self._vec[0] = cos_a[i]
             self._vec[1] = sin_a[i]
             self._geom_id[0] = -1
-            # flg_static=1 hits ONLY static scene obstacles/walls, never robot legs.
             dist = mujoco.mj_ray(
                 self.model,
                 data,
                 self._pnt,
                 self._vec,
-                None,
+                self._geomgroup,
                 1,
                 self._base_body_id,
                 self._geom_id,
             )
-            if 0.0 <= dist < cfg.max_range_m:
+            hit_gid = int(self._geom_id[0])
+            # Strictly accept static world geoms (body_id == 0) so Go2 limbs never self-occlude.
+            is_static_world = hit_gid >= 0 and int(self.model.geom_bodyid[hit_gid]) == 0
+            if is_static_world and 0.0 <= dist < cfg.max_range_m:
                 if cfg.noise_enabled and cfg.range_noise_std > 0.0:
                     dist += float(self._rng.normal(0.0, cfg.range_noise_std))
                 ranges[i] = min(cfg.max_range_m, max(cfg.min_range_m, dist))

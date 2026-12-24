@@ -35,7 +35,7 @@ from robot_dog.estimator import (
     quat_to_projected_gravity,
     tilt_from_projected_gravity,
 )
-from robot_dog.lidar import LidarSensorSuite
+from robot_dog.lidar import LidarConfig, LidarSensorSuite
 from robot_dog.navigator import (
     LocalOccupancyGrid,
     astar_plan,
@@ -802,7 +802,9 @@ def _run_navigation_episode(
 
     sensors = ProprioceptiveSensorSuite(model, noise=NoiseConfig(enabled=noise_enabled), seed=seed)
     delay = LatencyBuffer(delay_steps=sensor_delay_steps)
-    lidar = LidarSensorSuite(model, seed=seed)
+    lidar = LidarSensorSuite(
+        model, config=LidarConfig(noise_enabled=noise_enabled), seed=seed
+    )
     grid = LocalOccupancyGrid()
     estimator = StateEstimator(ema_alpha=1.0, max_tilt_rad=MAX_TILT_RAD)
     trot_hist = ObsHistoryBuffer(history_len=trot_policy.obs_history_len)
@@ -849,18 +851,27 @@ def _run_navigation_episode(
             scan = lidar.read(data, seq=tick // PERCEPTION_DECIMATION, wall_time=now)
             t0 = time.perf_counter()
             hit_pts = grid.update_scan(scan)
+            occ_pts = grid.occupied_world_points(near_xy=scan.pose_xy, radius_m=2.6)
+            obs_pts = (
+                np.vstack((hit_pts, occ_pts))
+                if (hit_pts.shape[0] > 0 and occ_pts.shape[0] > 0)
+                else (hit_pts if hit_pts.shape[0] > 0 else occ_pts)
+            )
             costmap = grid.build_costmap()
             path = astar_plan(grid, costmap, scan.pose_xy, goal_xy)
-            lookahead = select_lookahead(path, scan.pose_xy, goal_xy)
-            cmd_vel = dwa_select_velocity(
-                scan.pose_xy,
-                scan.pose_yaw,
-                cmd_vel,
-                lookahead,
-                goal_xy,
-                hit_pts,
-                goal_tolerance_m=goal_tolerance_m,
-            )
+            if not path:
+                cmd_vel = (0.0, 0.0, 0.0)
+            else:
+                lookahead = select_lookahead(path, scan.pose_xy, goal_xy)
+                cmd_vel = dwa_select_velocity(
+                    scan.pose_xy,
+                    scan.pose_yaw,
+                    cmd_vel,
+                    lookahead,
+                    goal_xy,
+                    obs_pts,
+                    goal_tolerance_m=goal_tolerance_m,
+                )
             plan_times_ms.append((time.perf_counter() - t0) * 1000.0)
 
         raw_sensor = sensors.read(data, seq=tick, wall_time=now)
@@ -932,16 +943,16 @@ def _run_navigation_episode(
             torques = bank.compute_torques(q, dq, motor_cmd, watchdog_ok=True)
             data.ctrl[:] = torques
             mujoco.mj_step(model, data)
+            if not collided:
+                for ci in range(int(data.ncon)):
+                    c = data.contact[ci]
+                    if int(c.geom1) in obs_geom_ids or int(c.geom2) in obs_geom_ids:
+                        collided = True
+                        break
 
         if not (np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))):
             survived = False
             break
-
-        for ci in range(int(data.ncon)):
-            c = data.contact[ci]
-            if int(c.geom1) in obs_geom_ids or int(c.geom2) in obs_geom_ids:
-                collided = True
-                break
 
         cur_xy = (float(data.qpos[0]), float(data.qpos[1]))
         path_len += math.hypot(cur_xy[0] - prev_xy[0], cur_xy[1] - prev_xy[1])
@@ -981,6 +992,12 @@ def evaluate_navigation_benchmark(
     """Evaluate closed-loop LiDAR + A* + DWA navigation across obstacle-course seeds."""
     if isinstance(seeds, bool) or not isinstance(seeds, int) or seeds < 1:
         raise ValueError(f"seeds must be an int >= 1, got {seeds!r}")
+    if not (math.isfinite(max_episode_s) and max_episode_s > 0.0):
+        raise ValueError(f"max_episode_s must be finite and > 0, got {max_episode_s!r}")
+    if not (math.isfinite(goal_tolerance_m) and goal_tolerance_m > 0.0):
+        raise ValueError(f"goal_tolerance_m must be finite and > 0, got {goal_tolerance_m!r}")
+    if not (math.isfinite(goal_xy[0]) and math.isfinite(goal_xy[1])):
+        raise ValueError(f"goal_xy must be finite, got {goal_xy!r}")
     trot_pol = OnnxPolicy(trot_policy_path)
     trot_gains = validate_onnx_metadata(
         trot_pol.metadata, expected_obs_dim=trot_pol.obs_dim, expected_skill="locomotion"

@@ -24,7 +24,7 @@ from robot_dog.config import (
     WATCHDOG_TIMEOUT_S,
     ZmqEndpoints,
 )
-from robot_dog.lidar import LidarSensorSuite
+from robot_dog.lidar import LidarConfig, LidarSensorSuite
 from robot_dog.protocol import (
     DisturbanceCommand,
     MotorCommand,
@@ -150,7 +150,11 @@ class PlantServer:
             self.config.enable_perception or self.config.terrain == "obstacles"
         )
         self.lidar: LidarSensorSuite | None = (
-            LidarSensorSuite(self.model, seed=self.config.seed)
+            LidarSensorSuite(
+                self.model,
+                config=LidarConfig(noise_enabled=self.config.noise.enabled),
+                seed=self.config.seed,
+            )
             if self._perception_enabled
             else None
         )

@@ -121,6 +121,42 @@ def test_lidar_hits_static_obstacle_and_ignores_self() -> None:
     # Directly behind should not self-hit the robot legs.
     assert scan.lidar_ranges[0] > 0.5
 
+    # Rolled on its side (fallen/recovery pose): Go2 limbs MUST still never self-occlude.
+    data.qpos[3:7] = (0.70710678, 0.70710678, 0.0, 0.0)
+    data.qpos[2] = 0.20
+    mujoco.mj_forward(model, data)
+    fallen_scan = suite.read(data, seq=1, wall_time=0.01)
+    assert all(r > 1.0 for r in fallen_scan.lidar_ranges)
+
+
+def test_costmap_no_silent_clip_config_validation_and_dup_seq(tmp_path: Path) -> None:
+    grid = LocalOccupancyGrid()
+    scan = _sample_perception(seq=5)
+    # Place a hit at (2.0, 0.0) (range=2.0 along ray angle 0 -> idx 18 for 36 rays).
+    ranges = list(scan.lidar_ranges)
+    ranges[18] = 2.0
+    hit_scan = PerceptionFrame(**{**scan.__dict__, "lidar_ranges": tuple(ranges)})
+    grid.update_scan(hit_scan)
+
+    # inflation_radius_m > default soft_radius_m (0.70) must NOT silently clip at 0.70.
+    cm = grid.build_costmap(inflation_radius_m=0.90)
+    cx, cy = grid.world_to_grid(2.0 + 0.75, 0.0)
+    assert cm[cy, cx] >= 1.0
+
+    with pytest.raises(ValueError, match="finite"):
+        NavigatorConfig(waypoints=((float("nan"), 0.0),))
+    with pytest.raises(ValueError, match="inflation_radius_m"):
+        NavigatorConfig(inflation_radius_m=0.0)
+
+    # Duplicate PerceptionFrame.seq increments dropped_perception without re-updating grid.
+    ep = ZmqEndpoints.from_ports(18755, 18756, 18757, 18758, 18759)
+    with AutonomousNavigator(NavigatorConfig(endpoints=ep)) as nav:
+        nav.process_perception(hit_scan, now=0.1)
+        log_before = nav.grid._log_odds.copy()
+        nav.process_perception(hit_scan, now=0.15)
+        assert nav.build_metrics().dropped_perception_packets == 1
+        assert (nav.grid._log_odds == log_before).all()
+
 
 def test_occupancy_grid_astar_and_dwa_detour_around_barrier() -> None:
     # Build a synthetic scan with a barrier straight ahead at x=1.5, y in [-0.6, 0.6].

@@ -117,6 +117,24 @@ class LocalOccupancyGrid:
     def occupied_mask(self) -> np.ndarray:
         return self._log_odds >= self.occ_threshold
 
+    def occupied_world_points(
+        self,
+        *,
+        near_xy: tuple[float, float] | None = None,
+        radius_m: float = 3.0,
+    ) -> np.ndarray:
+        """Return ``(K, 2)`` world XY centers of persistent occupied cells."""
+        oy, ox = np.nonzero(self.occupied_mask())
+        if oy.size == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        xs = self.x_min + (ox + 0.5) * self.resolution
+        ys = self.y_min + (oy + 0.5) * self.resolution
+        pts = np.column_stack((xs, ys)).astype(np.float64, copy=False)
+        if near_xy is not None:
+            dists = np.hypot(pts[:, 0] - near_xy[0], pts[:, 1] - near_xy[1])
+            pts = pts[dists <= radius_m]
+        return pts
+
     def build_costmap(
         self,
         *,
@@ -124,6 +142,7 @@ class LocalOccupancyGrid:
         soft_radius_m: float = 0.70,
     ) -> np.ndarray:
         """Return float32 costmap: ``>= 1.0`` hard lethal, ``(0, 1)`` soft clearance cost."""
+        effective_soft = max(float(soft_radius_m), float(inflation_radius_m))
         occ = self.occupied_mask()
         costmap = np.zeros((self.ny, self.nx), dtype=np.float32)
         if not np.any(occ):
@@ -131,14 +150,14 @@ class LocalOccupancyGrid:
 
         oy, ox = np.nonzero(occ)
         hard_cells = max(1, int(math.ceil(inflation_radius_m / self.resolution)))
-        soft_cells = max(hard_cells, int(math.ceil(soft_radius_m / self.resolution)))
-        inv_soft_span = 1.0 / max(1e-6, soft_radius_m - inflation_radius_m)
+        soft_cells = max(hard_cells, int(math.ceil(effective_soft / self.resolution)))
+        inv_soft_span = 1.0 / max(1e-6, effective_soft - inflation_radius_m)
 
         # Precompute relative disk kernel once per call (small: ~9x9 for 0.7m/0.15m).
         offs = np.arange(-soft_cells, soft_cells + 1)
         dy_g, dx_g = np.meshgrid(offs, offs, indexing="ij")
         dist_m = np.hypot(dx_g, dy_g) * self.resolution
-        mask = dist_m <= soft_radius_m
+        mask = dist_m <= effective_soft
         k_dy = dy_g[mask]
         k_dx = dx_g[mask]
         k_cost = np.where(
@@ -312,7 +331,7 @@ def dwa_select_velocity(
 
     valid = min_clear > hard_clearance_m
     if not np.any(valid):
-        # Turn toward the clearer side (left vs right obstacle distance).
+        # Turn toward the clearer side, with hysteresis from prev_cmd[2] to avoid flip-flop.
         left_clear = 2.0
         right_clear = 2.0
         if obstacle_pts.shape[0] > 0:
@@ -325,7 +344,11 @@ def dwa_select_velocity(
                 left_clear = float(np.min(d_obs[left_mask]))
             if np.any(right_mask):
                 right_clear = float(np.min(d_obs[right_mask]))
-        return (0.0, 0.0, 0.65 if left_clear >= right_clear else -0.65)
+        if abs(left_clear - right_clear) < 0.15 and abs(prev_cmd[2]) > 0.2:
+            turn_sign = 1.0 if prev_cmd[2] > 0.0 else -1.0
+        else:
+            turn_sign = 1.0 if left_clear >= right_clear else -1.0
+        return (0.0, 0.0, 0.65 * turn_sign)
 
     start_dist = math.hypot(lx - px, ly - py)
     progress = start_dist - np.hypot(lx - end_x, ly - end_y)
@@ -375,14 +398,26 @@ class NavigatorConfig:
     waypoints: tuple[tuple[float, float], ...] = ((5.0, 0.0),)
     goal_tolerance_m: float = 0.45
     inflation_radius_m: float = 0.36
+    soft_radius_m: float = 0.70
     hard_clearance_m: float = 0.34
     lookahead_m: float = 0.85
 
     def __post_init__(self) -> None:
         if not self.waypoints:
             raise ValueError("waypoints must be non-empty")
-        if self.goal_tolerance_m <= 0.0 or not math.isfinite(self.goal_tolerance_m):
-            raise ValueError("goal_tolerance_m must be finite and > 0")
+        for wx, wy in self.waypoints:
+            if not (math.isfinite(wx) and math.isfinite(wy)):
+                raise ValueError(f"waypoint coordinates must be finite, got {(wx, wy)!r}")
+        for name in (
+            "goal_tolerance_m",
+            "inflation_radius_m",
+            "soft_radius_m",
+            "hard_clearance_m",
+            "lookahead_m",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0, got {val!r}")
 
 
 @dataclass(frozen=True)
@@ -414,6 +449,7 @@ class AutonomousNavigator:
         self._prev_cmd: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._last_path: list[tuple[float, float]] = []
         self._cmd_seq = 0
+        self._last_perc_seq: int | None = None
         self._plans = 0
         self._dropped_perception = 0
         self._plan_durations_ms: deque[float] = deque(maxlen=10_000)
@@ -452,35 +488,63 @@ class AutonomousNavigator:
         t0 = time.perf_counter()
         clock = time.monotonic() if now is None else float(now)
 
-        hit_pts = self.grid.update_scan(frame)
-        costmap = self.grid.build_costmap(inflation_radius_m=self.config.inflation_radius_m)
-
-        goal = self.active_waypoint
-        dist_goal = math.hypot(goal[0] - frame.pose_xy[0], goal[1] - frame.pose_xy[1])
-        if dist_goal <= self.config.goal_tolerance_m:
-            if self._wp_idx + 1 < len(self.config.waypoints):
-                self._wp_idx += 1
-                goal = self.active_waypoint
-            else:
-                self._goal_reached = True
+        if self._last_perc_seq is not None and frame.seq <= self._last_perc_seq:
+            self._dropped_perception += 1
+            return VelocityCommand(
+                seq=self._cmd_seq,
+                timestamp=clock,
+                vx=self._prev_cmd[0],
+                vy=self._prev_cmd[1],
+                yaw_rate=self._prev_cmd[2],
+                emergency_stop=False,
+            )
+        self._last_perc_seq = frame.seq
 
         if self._goal_reached:
             self._last_path = []
             vel = (0.0, 0.0, 0.0)
         else:
-            path = astar_plan(self.grid, costmap, frame.pose_xy, goal)
-            self._last_path = path
-            lookahead = select_lookahead(path, frame.pose_xy, goal, self.config.lookahead_m)
-            vel = dwa_select_velocity(
-                frame.pose_xy,
-                frame.pose_yaw,
-                self._prev_cmd,
-                lookahead,
-                goal,
-                hit_pts,
-                hard_clearance_m=self.config.hard_clearance_m,
-                goal_tolerance_m=self.config.goal_tolerance_m,
+            hit_pts = self.grid.update_scan(frame)
+            occ_pts = self.grid.occupied_world_points(near_xy=frame.pose_xy, radius_m=2.6)
+            obs_pts = (
+                np.vstack((hit_pts, occ_pts))
+                if (hit_pts.shape[0] > 0 and occ_pts.shape[0] > 0)
+                else (hit_pts if hit_pts.shape[0] > 0 else occ_pts)
             )
+            costmap = self.grid.build_costmap(
+                inflation_radius_m=self.config.inflation_radius_m,
+                soft_radius_m=self.config.soft_radius_m,
+            )
+
+            goal = self.active_waypoint
+            dist_goal = math.hypot(goal[0] - frame.pose_xy[0], goal[1] - frame.pose_xy[1])
+            if dist_goal <= self.config.goal_tolerance_m:
+                if self._wp_idx + 1 < len(self.config.waypoints):
+                    self._wp_idx += 1
+                    goal = self.active_waypoint
+                else:
+                    self._goal_reached = True
+
+            if self._goal_reached:
+                self._last_path = []
+                vel = (0.0, 0.0, 0.0)
+            else:
+                path = astar_plan(self.grid, costmap, frame.pose_xy, goal)
+                self._last_path = path
+                if not path:
+                    vel = (0.0, 0.0, 0.0)
+                else:
+                    lookahead = select_lookahead(path, frame.pose_xy, goal, self.config.lookahead_m)
+                    vel = dwa_select_velocity(
+                        frame.pose_xy,
+                        frame.pose_yaw,
+                        self._prev_cmd,
+                        lookahead,
+                        goal,
+                        obs_pts,
+                        hard_clearance_m=self.config.hard_clearance_m,
+                        goal_tolerance_m=self.config.goal_tolerance_m,
+                    )
 
         self._prev_cmd = vel
         cmd = VelocityCommand(
