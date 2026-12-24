@@ -19,8 +19,12 @@ from robot_dog.config import (
     MAX_OBS_HISTORY_LEN,
     OBS_DIM,
     POLICY_DT,
+    RECOVERY_ACTION_CLIP,
+    RECOVERY_ACTION_SCALE,
     TORQUE_LIMITS,
 )
+
+VALID_SKILLS: tuple[str, ...] = ("locomotion", "recover")
 
 _METADATA_KEYS_REQUIRED = (
     "obs_dim",
@@ -70,6 +74,7 @@ class TrainingSpec:
     action_dim: int = ACTION_DIM
     action_scale: float = ACTION_SCALE
     action_clip: float = ACTION_CLIP
+    skill: str = "locomotion"
     joint_names: tuple[str, ...] = JOINT_NAMES
     default_joint_angles: tuple[float, ...] = DEFAULT_JOINT_ANGLES
     torque_limits: tuple[float, ...] = TORQUE_LIMITS
@@ -96,6 +101,20 @@ class TrainingSpec:
         if self.action_dim != ACTION_DIM:
             raise ValueError(
                 f"action_dim ({self.action_dim}) must match config.ACTION_DIM ({ACTION_DIM})"
+            )
+        if self.skill not in VALID_SKILLS:
+            raise ValueError(f"skill must be one of {VALID_SKILLS}, got {self.skill!r}")
+        exp_scale = RECOVERY_ACTION_SCALE if self.skill == "recover" else ACTION_SCALE
+        exp_clip = RECOVERY_ACTION_CLIP if self.skill == "recover" else ACTION_CLIP
+        if not math.isclose(self.action_scale, exp_scale, rel_tol=1e-5, abs_tol=1e-6):
+            raise ValueError(
+                f"action_scale ({self.action_scale}) must match {exp_scale} "
+                f"for skill={self.skill!r}"
+            )
+        if not math.isclose(self.action_clip, exp_clip, rel_tol=1e-5, abs_tol=1e-6):
+            raise ValueError(
+                f"action_clip ({self.action_clip}) must match {exp_clip} "
+                f"for skill={self.skill!r}"
             )
         if self.kp < 0.0 or not math.isfinite(self.kp):
             raise ValueError(f"kp must be finite and >= 0, got {self.kp!r}")
@@ -136,6 +155,25 @@ class TrainingSpec:
             push_vel_range=(-0.45, 0.45),
         )
 
+    @classmethod
+    def recovery(cls, *, enable_domain_randomization: bool = True) -> TrainingSpec:
+        """Preset for V2 dedicated fall-recovery ('get-up') policy."""
+        return cls(
+            kp=35.0,
+            kd=0.5,
+            obs_history_len=DEFAULT_TROT_HISTORY_LEN,
+            action_scale=RECOVERY_ACTION_SCALE,
+            action_clip=RECOVERY_ACTION_CLIP,
+            hidden_dims=(256, 128),
+            skill="recover",
+            enable_domain_randomization=enable_domain_randomization,
+            friction_range=(0.25, 1.2),
+            mass_delta_range=(-1.5, 1.5),
+            kp_scale_range=(0.85, 1.15),
+            kd_scale_range=(0.8, 1.2),
+            push_vel_range=(0.0, 0.0),
+        )
+
     @property
     def physics_substeps(self) -> int:
         return round(self.policy_dt / self.sim_dt)
@@ -148,6 +186,7 @@ class TrainingSpec:
             "action_dim": str(self.action_dim),
             "action_scale": f"{self.action_scale:.8g}",
             "action_clip": f"{self.action_clip:.8g}",
+            "skill": self.skill,
             "kp": f"{self.kp:.8g}",
             "kd": f"{self.kd:.8g}",
             "joint_names": ",".join(self.joint_names),
@@ -162,6 +201,7 @@ def validate_onnx_metadata(
     metadata: Mapping[str, str],
     *,
     expected_obs_dim: int | None = None,
+    expected_skill: str | None = None,
 ) -> dict[str, float]:
     """Validate embedded ONNX contract metadata against local ``config.py``.
 
@@ -169,11 +209,23 @@ def validate_onnx_metadata(
     without any contract metadata return an empty dict.
     """
     if not any(key in metadata for key in _METADATA_KEYS_REQUIRED):
+        if expected_skill is not None and expected_skill != "locomotion":
+            raise ValueError(
+                f"Legacy policy has no metadata; cannot load as skill={expected_skill!r}"
+            )
         return {}
 
     missing = [key for key in _METADATA_KEYS_REQUIRED if key not in metadata]
     if missing:
         raise ValueError(f"Incomplete ONNX metadata (missing {missing})")
+
+    skill = metadata.get("skill", "locomotion")
+    if skill not in VALID_SKILLS:
+        raise ValueError(f"ONNX skill must be one of {VALID_SKILLS}, got {skill!r}")
+    if expected_skill is not None and skill != expected_skill:
+        raise ValueError(
+            f"ONNX metadata skill={skill!r} != expected_skill={expected_skill!r}"
+        )
 
     if "obs_history_len" in metadata:
         hist_len = _parse_strict_int("obs_history_len", metadata["obs_history_len"])
@@ -198,13 +250,17 @@ def validate_onnx_metadata(
         raise ValueError(
             f"ONNX action_dim={metadata['action_dim']} != config.ACTION_DIM={ACTION_DIM}"
         )
-    if not math.isclose(float(metadata["action_scale"]), ACTION_SCALE, rel_tol=1e-5, abs_tol=1e-6):
+    exp_scale = RECOVERY_ACTION_SCALE if skill == "recover" else ACTION_SCALE
+    exp_clip = RECOVERY_ACTION_CLIP if skill == "recover" else ACTION_CLIP
+    if not math.isclose(float(metadata["action_scale"]), exp_scale, rel_tol=1e-5, abs_tol=1e-6):
         raise ValueError(
-            f"ONNX action_scale={metadata['action_scale']} != config.ACTION_SCALE={ACTION_SCALE}"
+            f"ONNX action_scale={metadata['action_scale']} != expected {exp_scale} "
+            f"for skill={skill!r}"
         )
-    if not math.isclose(float(metadata["action_clip"]), ACTION_CLIP, rel_tol=1e-5, abs_tol=1e-6):
+    if not math.isclose(float(metadata["action_clip"]), exp_clip, rel_tol=1e-5, abs_tol=1e-6):
         raise ValueError(
-            f"ONNX action_clip={metadata['action_clip']} != config.ACTION_CLIP={ACTION_CLIP}"
+            f"ONNX action_clip={metadata['action_clip']} != expected {exp_clip} "
+            f"for skill={skill!r}"
         )
     if tuple(metadata["joint_names"].split(",")) != JOINT_NAMES:
         raise ValueError(

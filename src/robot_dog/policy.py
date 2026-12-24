@@ -42,13 +42,32 @@ class PolicyMetrics:
     p99_ms: float
 
 
-def action_to_target_pos(action: np.ndarray) -> tuple[float, ...]:
+def action_to_target_pos(
+    action: np.ndarray,
+    *,
+    action_scale: float = ACTION_SCALE,
+    action_clip: float = ACTION_CLIP,
+) -> tuple[float, ...]:
     """Convert a raw/normalized policy action vector into Go2 target joint angles."""
+    if (
+        isinstance(action_scale, bool)
+        or not isinstance(action_scale, (int, float))
+        or not math.isfinite(action_scale)
+        or action_scale <= 0.0
+    ):
+        raise ValueError(f"action_scale must be finite and > 0, got {action_scale!r}")
+    if (
+        isinstance(action_clip, bool)
+        or not isinstance(action_clip, (int, float))
+        or not math.isfinite(action_clip)
+        or action_clip <= 0.0
+    ):
+        raise ValueError(f"action_clip must be finite and > 0, got {action_clip!r}")
     arr = np.asarray(action, dtype=np.float64)
     if arr.shape != (ACTION_DIM,) or not np.all(np.isfinite(arr)):
         raise ValueError(f"action must be shape ({ACTION_DIM},) finite")
-    clipped = np.clip(arr, -ACTION_CLIP, ACTION_CLIP)
-    targets = _DEFAULT_Q + ACTION_SCALE * clipped
+    clipped = np.clip(arr, -float(action_clip), float(action_clip))
+    targets = _DEFAULT_Q + float(action_scale) * clipped
     return tuple(float(v) for v in targets)
 
 
@@ -112,8 +131,31 @@ class OnnxPolicy:
         self._input_name = inputs[0].name
         self._output_name = outputs[0].name
         self._metadata = dict(self._session.get_modelmeta().custom_metadata_map)
+        self._action_scale = self._parse_positive_meta("action_scale", ACTION_SCALE)
+        self._action_clip = self._parse_positive_meta("action_clip", ACTION_CLIP)
+        self._skill = self._metadata.get("skill", "locomotion")
         self._total_inferences = 0
         self._latencies_ms: deque[float] = deque(maxlen=30_000)
+
+    def _parse_positive_meta(self, key: str, default: float) -> float:
+        if key not in self._metadata:
+            return float(default)
+        val = float(self._metadata[key])
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"ONNX metadata {key} must be finite and > 0, got {val!r}")
+        return val
+
+    @property
+    def action_scale(self) -> float:
+        return self._action_scale
+
+    @property
+    def action_clip(self) -> float:
+        return self._action_clip
+
+    @property
+    def skill(self) -> str:
+        return self._skill
 
     @property
     def obs_dim(self) -> int:
@@ -155,7 +197,9 @@ class OnnxPolicy:
 
         self._total_inferences += 1
         self._latencies_ms.append(elapsed_ms)
-        return np.clip(out[0], -ACTION_CLIP, ACTION_CLIP).astype(np.float32, copy=False)
+        return np.clip(out[0], -self._action_clip, self._action_clip).astype(
+            np.float32, copy=False
+        )
 
     def build_metrics(self) -> PolicyMetrics:
         if not self._latencies_ms:

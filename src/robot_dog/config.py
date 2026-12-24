@@ -107,6 +107,14 @@ MAX_OBS_HISTORY_LEN: int = 16
 DEFAULT_TROT_HISTORY_LEN: int = 5
 ACTION_DIM: int = NUM_JOINTS
 ACTION_CLIP: float = 2.0  # ±2.0 * 0.25 = ±0.5 rad around DEFAULT_JOINT_ANGLES
+# Fall-recovery ("get-up") skill contract and hierarchical supervisor timing
+RECOVERY_ACTION_SCALE: float = 0.5  # ±1.0 rad around DEFAULT_JOINT_ANGLES for full roll-over ROM
+RECOVERY_ACTION_CLIP: float = 2.0
+RECOVERY_UPRIGHT_TILT_RAD: float = 0.40  # ~23 deg upright exit threshold
+RECOVERY_MAX_GYRO_RAD_S: float = 1.5  # settled body angular velocity threshold
+RECOVERY_HOLD_TICKS: int = 150  # 0.30 s continuous upright hold at 500 Hz
+RECOVERY_MAX_DURATION_S: float = 6.0  # safety timeout into latched ESTOP
+SKILL_HANDOFF_DURATION_S: float = 0.20  # 100 ticks at 500 Hz linear target/gain blend
 MAX_TILT_RAD: float = 1.05  # ~60 deg fall/safety cutoff
 OPERATOR_TIMEOUT_S: float = 0.5  # zero stale velocity commands after 500 ms
 

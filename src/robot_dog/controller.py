@@ -20,6 +20,7 @@ import zmq
 
 from robot_dog.config import (
     ACTION_DIM,
+    CONTROL_DT,
     DEFAULT_JOINT_ANGLES,
     DEFAULT_KD,
     DEFAULT_KP,
@@ -27,6 +28,9 @@ from robot_dog.config import (
     NUM_JOINTS,
     OPERATOR_TIMEOUT_S,
     POLICY_DECIMATION,
+    RECOVERY_HOLD_TICKS,
+    RECOVERY_MAX_DURATION_S,
+    SKILL_HANDOFF_DURATION_S,
     WATCHDOG_TIMEOUT_S,
     ZmqEndpoints,
 )
@@ -39,6 +43,13 @@ from robot_dog.protocol import (
     ZmqPublisher,
     ZmqSubscriber,
 )
+from robot_dog.supervisor import (
+    SkillState,
+    SkillSupervisor,
+    SkillTransition,
+    SupervisorConfig,
+    TargetSmoother,
+)
 from robot_dog.training_spec import validate_onnx_metadata
 
 
@@ -50,6 +61,12 @@ class ControllerConfig:
     endpoints: ZmqEndpoints = field(default_factory=ZmqEndpoints)
     kp: float = DEFAULT_KP
     kd: float = DEFAULT_KD
+    recover_policy_path: Path | None = None
+    recover_kp: float | None = None
+    recover_kd: float | None = None
+    handoff_duration_s: float = SKILL_HANDOFF_DURATION_S
+    max_recovery_s: float = RECOVERY_MAX_DURATION_S
+    recover_hold_ticks: int = RECOVERY_HOLD_TICKS
     policy_decimation: int = POLICY_DECIMATION
     sensor_timeout_s: float = WATCHDOG_TIMEOUT_S
     operator_timeout_s: float = OPERATOR_TIMEOUT_S
@@ -58,9 +75,13 @@ class ControllerConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "policy_path", Path(self.policy_path))
+        if self.recover_policy_path is not None:
+            object.__setattr__(self, "recover_policy_path", Path(self.recover_policy_path))
         for name, allow_zero in (
             ("kp", True),
             ("kd", True),
+            ("handoff_duration_s", True),
+            ("max_recovery_s", False),
             ("sensor_timeout_s", False),
             ("operator_timeout_s", False),
             ("max_tilt_rad", False),
@@ -73,6 +94,23 @@ class ControllerConfig:
                 raise ValueError(f"{name} must be >= 0, got {val!r}")
             if not allow_zero and val <= 0.0:
                 raise ValueError(f"{name} must be > 0, got {val!r}")
+        for opt_gain in ("recover_kp", "recover_kd"):
+            val = getattr(self, opt_gain)
+            if val is not None and (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val < 0.0
+            ):
+                raise ValueError(f"{opt_gain} must be finite >= 0 or None, got {val!r}")
+        if (
+            isinstance(self.recover_hold_ticks, bool)
+            or not isinstance(self.recover_hold_ticks, int)
+            or self.recover_hold_ticks < 1
+        ):
+            raise ValueError(
+                f"recover_hold_ticks must be an int >= 1, got {self.recover_hold_ticks!r}"
+            )
         if self.max_tilt_rad > math.pi:
             raise ValueError(f"max_tilt_rad must be in (0, pi], got {self.max_tilt_rad!r}")
         if self.ema_alpha > 1.0:
@@ -101,6 +139,9 @@ class ControllerMetrics:
     safety_cutoffs: int
     dropped_sensor_packets: int
     dropped_velocity_packets: int
+    skill_state: str
+    recovery_attempts: int
+    recovery_successes: int
 
 
 class OnboardController:
@@ -120,12 +161,50 @@ class OnboardController:
         )
         self.policy = OnnxPolicy(config.policy_path)
         self.policy_meta_gains = validate_onnx_metadata(
-            self.policy.metadata, expected_obs_dim=self.policy.obs_dim
+            self.policy.metadata,
+            expected_obs_dim=self.policy.obs_dim,
+            expected_skill="locomotion",
         )
         self._obs_history = ObsHistoryBuffer(history_len=self.policy.obs_history_len)
 
-        self._kp_tuple = (float(config.kp),) * NUM_JOINTS
-        self._kd_tuple = (float(config.kd),) * NUM_JOINTS
+        self.recover_policy: OnnxPolicy | None = None
+        self._recover_obs_history: ObsHistoryBuffer | None = None
+        self._recover_kp = float(config.kp)
+        self._recover_kd = float(config.kd)
+        if config.recover_policy_path is not None:
+            rec_pol = OnnxPolicy(config.recover_policy_path)
+            rec_gains = validate_onnx_metadata(
+                rec_pol.metadata,
+                expected_obs_dim=rec_pol.obs_dim,
+                expected_skill="recover",
+            )
+            self.recover_policy = rec_pol
+            self._recover_obs_history = ObsHistoryBuffer(history_len=rec_pol.obs_history_len)
+            self._recover_kp = (
+                rec_gains.get("kp", float(config.kp))
+                if config.recover_kp is None
+                else float(config.recover_kp)
+            )
+            self._recover_kd = (
+                rec_gains.get("kd", float(config.kd))
+                if config.recover_kd is None
+                else float(config.recover_kd)
+            )
+
+        handoff_ticks = max(0, round(config.handoff_duration_s / CONTROL_DT))
+        self.supervisor = SkillSupervisor(
+            SupervisorConfig(
+                has_recovery_policy=self.recover_policy is not None,
+                fall_tilt_rad=config.max_tilt_rad,
+                recover_hold_ticks=config.recover_hold_ticks,
+                max_recovery_s=config.max_recovery_s,
+                handoff_ticks=handoff_ticks,
+            )
+        )
+        self._smoother = TargetSmoother(handoff_ticks=handoff_ticks)
+
+        self._active_kp = float(config.kp)
+        self._active_kd = float(config.kd)
         self._zero_ff = (0.0,) * NUM_JOINTS
 
         self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
@@ -190,16 +269,30 @@ class OnboardController:
 
     @property
     def emergency_stop_latched(self) -> bool:
-        return self._emergency_stop
+        return self._emergency_stop or self.supervisor.estop_latched
 
-    def clear_emergency_stop(self) -> None:
+    @property
+    def skill_state(self) -> SkillState:
+        return self.supervisor.state
+
+    @property
+    def skill_transitions(self) -> tuple[SkillTransition, ...]:
+        return self.supervisor.transitions
+
+    def clear_emergency_stop(self, now: float = 0.0) -> None:
         """Explicitly clear a latched emergency stop and force fresh policy state."""
         self._emergency_stop = False
+        self.supervisor.clear_estop(now=now)
         self._reset_policy_state()
 
     def _reset_policy_state(self) -> None:
         self.estimator.reset()
         self._obs_history.reset()
+        if self._recover_obs_history is not None:
+            self._recover_obs_history.reset()
+        self._smoother.reset()
+        self._active_kp = float(self.config.kp)
+        self._active_kd = float(self.config.kd)
         self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
         self._target_pos = DEFAULT_JOINT_ANGLES
         self._force_policy_tick = True
@@ -218,6 +311,7 @@ class OnboardController:
             and (clock - self._last_sensor_time) > self.config.sensor_timeout_s
         ):
             self._sensor_timed_out = True
+            self.supervisor.reset()
             self._reset_policy_state()
             self._record_safety_state(False)
             return self._publish_motor_command(now=clock, enable=False)
@@ -267,15 +361,26 @@ class OnboardController:
             self._safety_cutoffs += 1
         self._was_safe = safe
 
-    def _publish_motor_command(self, *, now: float, enable: bool) -> MotorCommand:
+    def _publish_motor_command(
+        self,
+        *,
+        now: float,
+        enable: bool,
+        target_pos: tuple[float, ...] | None = None,
+        kp: float | None = None,
+        kd: float | None = None,
+    ) -> MotorCommand:
         if self._motor_pub is None:
             raise RuntimeError("OnboardController is closed")
+        eff_target = self._target_pos if target_pos is None else target_pos
+        eff_kp = self._active_kp if kp is None else float(kp)
+        eff_kd = self._active_kd if kd is None else float(kd)
         cmd = MotorCommand(
             seq=self._motor_seq,
             timestamp=now,
-            target_pos=self._target_pos,
-            kp=self._kp_tuple,
-            kd=self._kd_tuple,
+            target_pos=eff_target,
+            kp=(eff_kp,) * NUM_JOINTS,
+            kd=(eff_kd,) * NUM_JOINTS,
             torque_ff=self._zero_ff,
             enable=enable,
         )
@@ -284,39 +389,94 @@ class OnboardController:
         return cmd
 
     def process_sensor(self, sensor: SensorState, now: float | None = None) -> MotorCommand:
-        """Process one ``SensorState`` sample: 500 Hz estimator, 50 Hz policy, safety check."""
+        """Process one ``SensorState`` sample: 500 Hz estimator, 50 Hz skill FSM & ONNX policy."""
         t0 = time.perf_counter()
         clock = self._validate_clock(now)
 
         self._poll_velocity_command(clock)
-        estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
+        prev_skill = self.supervisor.state
+        obs_cmd = (0.0, 0.0, 0.0) if prev_skill == SkillState.RECOVER else self._cmd_vel
+        estimate = self.estimator.update(sensor, obs_cmd, self._last_action)
+        gyro_norm = float(np.linalg.norm(estimate.gyro))
 
-        safe = (not self._emergency_stop) and (not estimate.is_fallen)
-        recovering = (not self._was_safe) and safe
+        new_skill, policy_switched = self.supervisor.update(
+            now=clock,
+            tilt_rad=estimate.tilt_rad,
+            gyro_norm=gyro_norm,
+            is_fallen=estimate.is_fallen,
+            cmd_vel=self._cmd_vel,
+            emergency_stop=self._emergency_stop,
+        )
+        safe = new_skill != SkillState.ESTOP
         self._record_safety_state(safe)
 
-        if recovering:
-            # Avoid re-enabling motors with pre-fault stale targets/action/EMA/history state.
-            self.estimator.reset()
-            self._obs_history.reset()
-            self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
-            self._target_pos = DEFAULT_JOINT_ANGLES
-            self._force_policy_tick = True
-            estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
+        if policy_switched:
+            if new_skill == SkillState.RECOVER:
+                self._smoother.start_blend(self._target_pos, self._active_kp, self._active_kd)
+                if self._recover_obs_history is not None:
+                    self._recover_obs_history.reset()
+                self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+                self._active_kp = self._recover_kp
+                self._active_kd = self._recover_kd
+                self._force_policy_tick = True
+                estimate = self.estimator.update(sensor, (0.0, 0.0, 0.0), self._last_action)
+            elif prev_skill == SkillState.RECOVER:
+                self._smoother.start_blend(self._target_pos, self._active_kp, self._active_kd)
+                self._obs_history.reset()
+                self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+                self._active_kp = float(self.config.kp)
+                self._active_kd = float(self.config.kd)
+                self._force_policy_tick = True
+                estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
+            else:
+                # Re-arming from non-latched tilt ESTOP: clear stale estimator/action/history.
+                self.estimator.reset()
+                self._obs_history.reset()
+                self._smoother.reset()
+                self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+                self._target_pos = DEFAULT_JOINT_ANGLES
+                self._active_kp = float(self.config.kp)
+                self._active_kd = float(self.config.kd)
+                self._force_policy_tick = True
+                estimate = self.estimator.update(sensor, self._cmd_vel, self._last_action)
 
         run_policy = safe and (
             self._force_policy_tick
             or (self._control_ticks % self.config.policy_decimation == 0)
         )
         if run_policy:
-            stacked_obs = self._obs_history.push(estimate.obs)
-            action = self.policy.infer(stacked_obs)
+            if new_skill == SkillState.RECOVER and self.recover_policy is not None:
+                assert self._recover_obs_history is not None
+                active_policy = self.recover_policy
+                active_history = self._recover_obs_history
+            else:
+                active_policy = self.policy
+                active_history = self._obs_history
+            stacked_obs = active_history.push(estimate.obs)
+            action = active_policy.infer(stacked_obs)
             self._last_action = action
-            self._target_pos = action_to_target_pos(action)
+            self._target_pos = action_to_target_pos(
+                action,
+                action_scale=active_policy.action_scale,
+                action_clip=active_policy.action_clip,
+            )
             self._policy_ticks += 1
             self._force_policy_tick = False
 
-        cmd = self._publish_motor_command(now=clock, enable=safe)
+        if safe:
+            out_target, out_kp, out_kd = self._smoother.apply(
+                self._target_pos, self._active_kp, self._active_kd
+            )
+        else:
+            out_target, out_kp, out_kd = self._target_pos, self._active_kp, self._active_kd
+
+        cmd = self._publish_motor_command(
+            now=clock,
+            enable=safe,
+            target_pos=out_target,
+            kp=out_kp,
+            kd=out_kd,
+        )
         self._last_sensor_seq = sensor.seq
         self._last_sensor_time = clock
         self._sensor_timed_out = False
@@ -373,6 +533,9 @@ class OnboardController:
             safety_cutoffs=self._safety_cutoffs,
             dropped_sensor_packets=self._dropped_sensor_packets,
             dropped_velocity_packets=self._dropped_velocity_packets,
+            skill_state=self.supervisor.state.value,
+            recovery_attempts=self.supervisor.recovery_attempts,
+            recovery_successes=self.supervisor.recovery_successes,
         )
 
     def run(
@@ -420,6 +583,12 @@ class OnboardController:
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unitree Go2 Onboard Controller (500/50 Hz ONNX)")
     parser.add_argument("--policy", type=Path, required=True, help="Path to exported policy.onnx")
+    parser.add_argument(
+        "--recover-policy",
+        type=Path,
+        default=None,
+        help="Optional path to fall-recovery ONNX policy",
+    )
     parser.add_argument("--kp", type=float, default=None, help="Override PD kp (else metadata)")
     parser.add_argument("--kd", type=float, default=None, help="Override PD kd (else metadata)")
     parser.add_argument("--ema-alpha", type=float, default=1.0)
@@ -451,6 +620,7 @@ def main() -> None:
         endpoints=endpoints,
         kp=kp,
         kd=kd,
+        recover_policy_path=args.recover_policy,
         ema_alpha=args.ema_alpha,
         max_tilt_rad=args.max_tilt_rad,
     )

@@ -31,20 +31,30 @@ def main() -> None:
     )
     from robot_dog.training_spec import TrainingSpec
     from training.go2_mjx_env import train_go2_ppo
+    from training.go2_recovery_env import train_go2_recovery_ppo
 
     profile = os.environ.get("GO2_PROFILE", "trot").strip().lower()
     enable_dr = os.environ.get("GO2_DR", "1").strip() not in ("0", "false", "False", "no")
-    num_timesteps = int(os.environ.get("GO2_TIMESTEPS", "32000000"))
+    default_steps = "20000000" if profile == "recover" else "32000000"
+    num_timesteps = int(os.environ.get("GO2_TIMESTEPS", default_steps))
     num_envs = int(os.environ.get("GO2_NUM_ENVS", "4096"))
     seed = int(os.environ.get("GO2_SEED", "0"))
     if profile == "trot":
         spec = TrainingSpec.trotting(enable_domain_randomization=enable_dr)
         tag = "trot" if enable_dr else "trot_nodr"
+        train_fn = train_go2_ppo
+    elif profile == "recover":
+        spec = TrainingSpec.recovery(enable_domain_randomization=enable_dr)
+        tag = "recover" if enable_dr else "recover_nodr"
+        train_fn = train_go2_recovery_ppo
     elif profile == "v1":
         spec = TrainingSpec(enable_domain_randomization=enable_dr)
         tag = "dr" if enable_dr else "baseline"
+        train_fn = train_go2_ppo
     else:
-        raise ValueError(f"Unsupported GO2_PROFILE={profile!r} (expected 'trot' or 'v1')")
+        raise ValueError(
+            f"Unsupported GO2_PROFILE={profile!r} (expected 'trot', 'recover', or 'v1')"
+        )
 
     devices = jax.devices()
     print(f"JAX devices: {devices}", flush=True)
@@ -63,14 +73,26 @@ def main() -> None:
     def progress_fn(num_steps: int, metrics: dict) -> None:
         elapsed = time.monotonic() - t0
         reward = float(metrics.get("eval/episode_reward", 0.0))
-        lin_err = float(metrics.get("eval/episode_lin_vel_err", 0.0))
-        fwd_vel = float(metrics.get("eval/episode_forward_vel", 0.0))
-        print(
-            f"[{elapsed:6.1f}s] steps={num_steps:>10,} | "
-            f"reward={reward:8.2f} | lin_vel_err={lin_err:.3f} m/s | "
-            f"fwd_vel={fwd_vel:.3f} m/s",
-            flush=True,
-        )
+        if profile == "recover":
+            ep_len = max(1.0, float(metrics.get("eval/avg_episode_length", 1.0)))
+            upright = float(metrics.get("eval/episode_upright", 0.0)) / ep_len
+            height = float(metrics.get("eval/episode_base_height", 0.0)) / ep_len
+            recov = float(metrics.get("eval/episode_is_recovered", 0.0)) / ep_len
+            print(
+                f"[{elapsed:6.1f}s] steps={num_steps:>10,} | "
+                f"reward={reward:8.2f} | upright={upright:+.3f} | "
+                f"h={height:.3f}m | recov={recov * 100:.1f}%",
+                flush=True,
+            )
+        else:
+            lin_err = float(metrics.get("eval/episode_lin_vel_err", 0.0))
+            fwd_vel = float(metrics.get("eval/episode_forward_vel", 0.0))
+            print(
+                f"[{elapsed:6.1f}s] steps={num_steps:>10,} | "
+                f"reward={reward:8.2f} | lin_vel_err={lin_err:.3f} m/s | "
+                f"fwd_vel={fwd_vel:.3f} m/s",
+                flush=True,
+            )
 
     out_dir = repo_dir / "models"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -101,7 +123,7 @@ def main() -> None:
         except Exception as exc:
             print(f"[ckpt] WARNING: failed to save checkpoint: {exc}", flush=True)
 
-    make_inference_fn, params, final_metrics, _env = train_go2_ppo(
+    make_inference_fn, params, final_metrics, _env = train_fn(
         spec,
         num_timesteps=num_timesteps,
         num_envs=num_envs,

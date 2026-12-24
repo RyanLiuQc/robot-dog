@@ -23,7 +23,10 @@ from robot_dog.config import (
     NUM_JOINTS,
     PHYSICS_SUBSTEPS,
     POLICY_DECIMATION,
+    RECOVERY_HOLD_TICKS,
+    RECOVERY_MAX_DURATION_S,
     SIM_DT,
+    SKILL_HANDOFF_DURATION_S,
 )
 from robot_dog.estimator import (
     ObsHistoryBuffer,
@@ -34,6 +37,7 @@ from robot_dog.estimator import (
 from robot_dog.policy import OnnxPolicy, action_to_target_pos
 from robot_dog.protocol import MotorCommand
 from robot_dog.sensors import LatencyBuffer, NoiseConfig, ProprioceptiveSensorSuite
+from robot_dog.supervisor import SkillState, SkillSupervisor, SupervisorConfig, TargetSmoother
 from robot_dog.terrain import FrictionController, TerrainKind, load_terrain_scene
 from robot_dog.training_spec import validate_onnx_metadata
 
@@ -403,4 +407,309 @@ def format_markdown_table(reports: Sequence[BenchmarkReport]) -> str:
                 f"{sc.mean_base_height:.3f} m | {sc.torque_saturation_rate * 100:.1f}% | "
                 f"{cot_str} |"
             )
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class RecoveryScenarioSpec:
+    """Definition of one fall-recovery benchmark scenario."""
+
+    name: str
+    roll_deg: float
+    friction_scale: float = 1.0
+    cmd_vx: float = 0.5
+    episode_s: float = 6.5
+
+
+DEFAULT_RECOVERY_SCENARIOS: tuple[RecoveryScenarioSpec, ...] = (
+    RecoveryScenarioSpec(name="side_fall", roll_deg=95.0, friction_scale=1.0, cmd_vx=0.5),
+    RecoveryScenarioSpec(name="upside_down", roll_deg=175.0, friction_scale=1.0, cmd_vx=0.5),
+    RecoveryScenarioSpec(name="side_fall_ice", roll_deg=95.0, friction_scale=0.35, cmd_vx=0.4),
+)
+
+
+@dataclass(frozen=True)
+class RecoveryScenarioResult:
+    """Aggregated multi-seed metrics for one fall-recovery scenario."""
+
+    name: str
+    trials: int
+    recovery_rate: float
+    mean_time_to_feet_s: float | None
+    mean_handoff_torque_jump_nm: float
+    torque_saturation_rate: float
+    final_base_height: float
+
+
+@dataclass(frozen=True)
+class RecoveryBenchmarkReport:
+    """Full knockdown recovery report for a dual-policy SkillSupervisor stack."""
+
+    trot_policy_path: str
+    recover_policy_path: str
+    seeds: int
+    scenarios: tuple[RecoveryScenarioResult, ...]
+
+
+def _roll_yaw_to_quat(roll_rad: float, yaw_rad: float) -> np.ndarray:
+    cr, sr = math.cos(0.5 * roll_rad), math.sin(0.5 * roll_rad)
+    cy, sy = math.cos(0.5 * yaw_rad), math.sin(0.5 * yaw_rad)
+    q = np.array([cr * cy, sr * cy, sr * sy, cr * sy], dtype=np.float64)
+    return q / np.linalg.norm(q)
+
+
+def _run_recovery_episode(
+    trot_policy: OnnxPolicy,
+    recover_policy: OnnxPolicy,
+    scenario: RecoveryScenarioSpec,
+    *,
+    seed: int,
+    trot_kp: float,
+    trot_kd: float,
+    rec_kp: float,
+    rec_kd: float,
+    noise_enabled: bool,
+    sensor_delay_steps: int,
+    recover_hold_ticks: int,
+    max_recovery_s: float,
+    handoff_ticks: int,
+) -> dict[str, Any]:
+    model, data = load_terrain_scene("flat", seed=seed, timestep=SIM_DT)
+    friction = FrictionController(model)
+    friction.set_scale(scenario.friction_scale)
+
+    qpos_adrs = np.asarray(
+        [
+            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+            for n in JOINT_NAMES
+        ],
+        dtype=np.intp,
+    )
+    dof_adrs = np.asarray(
+        [
+            int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+            for n in JOINT_NAMES
+        ],
+        dtype=np.intp,
+    )
+
+    rng = np.random.default_rng(seed)
+    sign = 1.0 if seed % 2 == 0 else -1.0
+    roll_rad = sign * math.radians(scenario.roll_deg)
+    yaw_rad = float(rng.uniform(-math.pi, math.pi))
+    data.qpos[0:3] = (0.0, 0.0, 0.16)
+    data.qpos[3:7] = _roll_yaw_to_quat(roll_rad, yaw_rad)
+    data.qpos[qpos_adrs] = np.asarray(DEFAULT_JOINT_ANGLES, dtype=np.float64) + rng.uniform(
+        -0.25, 0.25, size=NUM_JOINTS
+    )
+    data.qvel[:] = 0.0
+    mujoco.mj_forward(model, data)
+
+    sensors = ProprioceptiveSensorSuite(model, noise=NoiseConfig(enabled=noise_enabled), seed=seed)
+    delay = LatencyBuffer(delay_steps=sensor_delay_steps)
+    estimator = StateEstimator(ema_alpha=1.0, max_tilt_rad=MAX_TILT_RAD)
+    trot_hist = ObsHistoryBuffer(history_len=trot_policy.obs_history_len)
+    rec_hist = ObsHistoryBuffer(history_len=recover_policy.obs_history_len)
+    supervisor = SkillSupervisor(
+        SupervisorConfig(
+            has_recovery_policy=True,
+            fall_tilt_rad=MAX_TILT_RAD,
+            recover_hold_ticks=recover_hold_ticks,
+            max_recovery_s=max_recovery_s,
+            handoff_ticks=handoff_ticks,
+        )
+    )
+    smoother = TargetSmoother(handoff_ticks=handoff_ticks)
+    bank = ActuatorBank()
+
+    last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+    target_pos = DEFAULT_JOINT_ANGLES
+    active_kp, active_kd = float(trot_kp), float(trot_kd)
+    zero_ff = (0.0,) * NUM_JOINTS
+    cmd_vel = (scenario.cmd_vx, 0.0, 0.0)
+    force_policy = True
+    prev_torques: np.ndarray | None = None
+    max_handoff_jump = 0.0
+    handoff_monitor_left = 0
+    time_to_feet_s: float | None = None
+
+    total_ticks = max(1, round(scenario.episode_s / CONTROL_DT))
+    for tick in range(total_ticks):
+        now = tick * CONTROL_DT
+        raw_sensor = sensors.read(data, seq=tick, wall_time=now)
+        delayed = delay.push_and_pop(raw_sensor)
+        obs_cmd = (0.0, 0.0, 0.0) if supervisor.state == SkillState.RECOVER else cmd_vel
+        est = estimator.update(delayed, obs_cmd, last_action)
+        gyro_norm = float(np.linalg.norm(est.gyro))
+
+        new_skill, switched = supervisor.update(
+            now=now,
+            tilt_rad=est.tilt_rad,
+            gyro_norm=gyro_norm,
+            is_fallen=est.is_fallen,
+            cmd_vel=cmd_vel,
+            emergency_stop=False,
+        )
+        safe = new_skill != SkillState.ESTOP
+
+        if switched:
+            smoother.start_blend(target_pos, active_kp, active_kd)
+            handoff_monitor_left = max(1, handoff_ticks)
+            last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+            force_policy = True
+            if new_skill == SkillState.RECOVER:
+                rec_hist.reset()
+                active_kp, active_kd = float(rec_kp), float(rec_kd)
+                est = estimator.update(delayed, (0.0, 0.0, 0.0), last_action)
+            else:
+                trot_hist.reset()
+                active_kp, active_kd = float(trot_kp), float(trot_kd)
+                est = estimator.update(delayed, cmd_vel, last_action)
+                if time_to_feet_s is None and supervisor.recovery_successes >= 1:
+                    time_to_feet_s = now
+
+        if safe and (force_policy or tick % POLICY_DECIMATION == 0):
+            if new_skill == SkillState.RECOVER:
+                pol, hist = recover_policy, rec_hist
+            else:
+                pol, hist = trot_policy, trot_hist
+            stacked = hist.push(est.obs)
+            last_action = pol.infer(stacked)
+            target_pos = action_to_target_pos(
+                last_action, action_scale=pol.action_scale, action_clip=pol.action_clip
+            )
+            force_policy = False
+
+        if safe:
+            out_target, out_kp, out_kd = smoother.apply(target_pos, active_kp, active_kd)
+        else:
+            out_target, out_kp, out_kd = target_pos, active_kp, active_kd
+
+        motor_cmd = MotorCommand(
+            seq=tick,
+            timestamp=now,
+            target_pos=out_target,
+            kp=(out_kp,) * NUM_JOINTS,
+            kd=(out_kd,) * NUM_JOINTS,
+            torque_ff=zero_ff,
+            enable=safe,
+        )
+        for _ in range(PHYSICS_SUBSTEPS):
+            q = data.qpos[qpos_adrs]
+            dq = data.qvel[dof_adrs]
+            torques = bank.compute_torques(q, dq, motor_cmd, watchdog_ok=True)
+            data.ctrl[:] = torques
+            mujoco.mj_step(model, data)
+
+        if handoff_monitor_left > 0:
+            if prev_torques is not None:
+                jump = float(np.max(np.abs(torques - prev_torques)))
+                max_handoff_jump = max(max_handoff_jump, jump)
+            handoff_monitor_left -= 1
+        prev_torques = torques.copy()
+
+        if not (np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))):
+            break
+
+    quat = tuple(float(v) for v in data.qpos[3:7])
+    final_tilt = tilt_from_projected_gravity(quat_to_projected_gravity(quat))  # type: ignore[arg-type]
+    final_z = float(data.qpos[2])
+    recovered = (
+        supervisor.recovery_successes >= 1 and final_tilt < 0.6 and final_z > 0.18
+    )
+    return {
+        "recovered": recovered,
+        "time_to_feet_s": time_to_feet_s if recovered else None,
+        "max_handoff_jump_nm": max_handoff_jump,
+        "sat_rate": bank.saturation_rate,
+        "final_z": final_z,
+    }
+
+
+def evaluate_recovery_benchmark(
+    trot_policy_path: Path | str,
+    recover_policy_path: Path | str,
+    *,
+    seeds: int = 5,
+    noise_enabled: bool = True,
+    sensor_delay_steps: int = 1,
+    recover_hold_ticks: int = RECOVERY_HOLD_TICKS,
+    max_recovery_s: float = RECOVERY_MAX_DURATION_S,
+    handoff_duration_s: float = SKILL_HANDOFF_DURATION_S,
+    scenarios: Sequence[RecoveryScenarioSpec] = DEFAULT_RECOVERY_SCENARIOS,
+) -> RecoveryBenchmarkReport:
+    """Evaluate dual-policy SkillSupervisor knockdown recovery across scenarios."""
+    if isinstance(seeds, bool) or not isinstance(seeds, int) or seeds < 1:
+        raise ValueError(f"seeds must be an int >= 1, got {seeds!r}")
+    trot_pol = OnnxPolicy(trot_policy_path)
+    rec_pol = OnnxPolicy(recover_policy_path)
+    trot_gains = validate_onnx_metadata(
+        trot_pol.metadata, expected_obs_dim=trot_pol.obs_dim, expected_skill="locomotion"
+    )
+    rec_gains = validate_onnx_metadata(
+        rec_pol.metadata, expected_obs_dim=rec_pol.obs_dim, expected_skill="recover"
+    )
+    trot_kp = trot_gains.get("kp", DEFAULT_KP)
+    trot_kd = trot_gains.get("kd", DEFAULT_KD)
+    rec_kp = rec_gains.get("kp", trot_kp)
+    rec_kd = rec_gains.get("kd", trot_kd)
+    handoff_ticks = max(0, round(handoff_duration_s / CONTROL_DT))
+
+    results: list[RecoveryScenarioResult] = []
+    for scenario in scenarios:
+        trials = [
+            _run_recovery_episode(
+                trot_pol,
+                rec_pol,
+                scenario,
+                seed=seed,
+                trot_kp=trot_kp,
+                trot_kd=trot_kd,
+                rec_kp=rec_kp,
+                rec_kd=rec_kd,
+                noise_enabled=noise_enabled,
+                sensor_delay_steps=sensor_delay_steps,
+                recover_hold_ticks=recover_hold_ticks,
+                max_recovery_s=max_recovery_s,
+                handoff_ticks=handoff_ticks,
+            )
+            for seed in range(seeds)
+        ]
+        times = [t["time_to_feet_s"] for t in trials if t["time_to_feet_s"] is not None]
+        results.append(
+            RecoveryScenarioResult(
+                name=scenario.name,
+                trials=len(trials),
+                recovery_rate=float(np.mean([1.0 if t["recovered"] else 0.0 for t in trials])),
+                mean_time_to_feet_s=float(np.mean(times)) if times else None,
+                mean_handoff_torque_jump_nm=float(
+                    np.mean([t["max_handoff_jump_nm"] for t in trials])
+                ),
+                torque_saturation_rate=float(np.mean([t["sat_rate"] for t in trials])),
+                final_base_height=float(np.mean([t["final_z"] for t in trials])),
+            )
+        )
+
+    return RecoveryBenchmarkReport(
+        trot_policy_path=str(trot_policy_path),
+        recover_policy_path=str(recover_policy_path),
+        seeds=seeds,
+        scenarios=tuple(results),
+    )
+
+
+def format_recovery_markdown_table(report: RecoveryBenchmarkReport) -> str:
+    """Format a ``RecoveryBenchmarkReport`` into a compact Markdown table."""
+    lines = [
+        "| Scenario | Recovery % | Mean Time-to-Feet | Handoff Torque Jump "
+        "| Sat % | Final Height |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for sc in report.scenarios:
+        ttf = "n/a" if sc.mean_time_to_feet_s is None else f"{sc.mean_time_to_feet_s:.2f} s"
+        lines.append(
+            f"| {sc.name} | {sc.recovery_rate * 100:5.0f}% | {ttf} | "
+            f"{sc.mean_handoff_torque_jump_nm:.2f} Nm | {sc.torque_saturation_rate * 100:.1f}% | "
+            f"{sc.final_base_height:.3f} m |"
+        )
     return "\n".join(lines)

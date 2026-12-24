@@ -35,6 +35,7 @@ from robot_dog.training_spec import validate_onnx_metadata
 
 def _controller_process(
     policy_path: str,
+    recover_policy_path: str | None,
     endpoints: ZmqEndpoints,
     kp: float,
     kd: float,
@@ -42,6 +43,7 @@ def _controller_process(
 ) -> None:
     cfg = ControllerConfig(
         policy_path=Path(policy_path),
+        recover_policy_path=Path(recover_policy_path) if recover_policy_path else None,
         endpoints=endpoints,
         kp=kp,
         kd=kd,
@@ -105,6 +107,18 @@ def _resolve_policy(
     return export_standing_onnx(tmp_dir / "standing_fallback.onnx"), True
 
 
+def _resolve_recover_policy(
+    recover_arg: Path | None,
+    no_recover: bool,
+) -> Path | None:
+    if no_recover:
+        return None
+    if recover_arg is not None:
+        return recover_arg
+    default_rec = MODELS_DIR / "go2_policy_recover.onnx"
+    return default_rec if default_rec.is_file() else None
+
+
 def _stop_child(proc: multiprocessing.Process | None) -> None:
     if proc is None:
         return
@@ -117,6 +131,13 @@ def _stop_child(proc: multiprocessing.Process | None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Launch Unitree Go2 multi-process SITL stack")
     parser.add_argument("--policy", type=Path, default=None, help="Path to policy.onnx")
+    parser.add_argument(
+        "--recover-policy",
+        type=Path,
+        default=None,
+        help="Path to fall-recovery ONNX policy (auto-loads models/go2_policy_recover.onnx)",
+    )
+    parser.add_argument("--no-recover", action="store_true", help="Disable fall-recovery policy")
     parser.add_argument("--standing", action="store_true", help="Force standing fallback policy")
     parser.add_argument("--terrain", choices=("flat", "rough"), default="flat")
     parser.add_argument("--headless", action="store_true")
@@ -150,14 +171,19 @@ def main() -> None:
     )
     with tempfile.TemporaryDirectory() as tmp_dir:
         policy_path, is_fallback = _resolve_policy(args.policy, args.standing, Path(tmp_dir))
+        recover_path = _resolve_recover_policy(args.recover_policy, args.no_recover)
         pol = OnnxPolicy(policy_path)
-        meta_gains = validate_onnx_metadata(pol.metadata, expected_obs_dim=pol.obs_dim)
+        meta_gains = validate_onnx_metadata(
+            pol.metadata, expected_obs_dim=pol.obs_dim, expected_skill="locomotion"
+        )
         default_kp = 40.0 if is_fallback else meta_gains.get("kp", DEFAULT_KP)
         default_kd = 1.0 if is_fallback else meta_gains.get("kd", DEFAULT_KD)
         kp = default_kp if args.kp is None else args.kp
         kd = default_kd if args.kd is None else args.kd
 
         print(f"[run_sitl] Policy: {policy_path} (kp={kp}, kd={kd})")
+        if recover_path is not None:
+            print(f"[run_sitl] Recovery Policy: {recover_path}")
         print(f"[run_sitl] Terrain: {args.terrain} | Headless: {args.headless}")
         if not args.scripted:
             print(
@@ -171,7 +197,14 @@ def main() -> None:
         stop_event = multiprocessing.Event()
         ctrl_proc = multiprocessing.Process(
             target=_controller_process,
-            args=(str(policy_path), endpoints, kp, kd, stop_event),
+            args=(
+                str(policy_path),
+                str(recover_path) if recover_path is not None else None,
+                endpoints,
+                kp,
+                kd,
+                stop_event,
+            ),
             daemon=True,
         )
         ops_proc: multiprocessing.Process | None = None
