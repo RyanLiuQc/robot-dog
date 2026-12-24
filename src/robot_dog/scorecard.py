@@ -16,7 +16,6 @@ from robot_dog.protocol import PerceptionFrame, TelemetryFrame, VelocityCommand
 from robot_dog.recorder import iter_bag_records, read_bag_header
 from robot_dog.replay import ControllerReplayResult, NavigatorReplayResult
 
-_MAX_TORQUE_LIMIT = max(TORQUE_LIMITS)
 _SKILL_COLORS = {
     "IDLE": "#64748b",
     "TROT": "#22c55e",
@@ -61,9 +60,20 @@ def _svg_line_chart(
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
+    clean_series: list[tuple[str, str, list[float], list[float]]] = []
+    for name, color, xs, ys in series:
+        cxs: list[float] = []
+        cys: list[float] = []
+        for x, y in zip(xs, ys, strict=True):
+            if math.isfinite(x) and math.isfinite(y):
+                cxs.append(x)
+                cys.append(y)
+        clean_series.append((name, color, cxs, cys))
+    series = clean_series
+
     all_x = [x for _n, _c, xs, _ys in series for x in xs]
     all_y = [y for _n, _c, _xs, ys in series for y in ys]
-    if ref_line is not None:
+    if ref_line is not None and math.isfinite(ref_line[0]):
         all_y.append(ref_line[0])
 
     if not all_x or not all_y:
@@ -155,6 +165,10 @@ def _svg_trajectory_map(
     width: int = 760,
     height: int = 260,
 ) -> str:
+    trajectory_xy = [p for p in trajectory_xy if math.isfinite(p[0]) and math.isfinite(p[1])]
+    obstacle_pts = [p for p in obstacle_pts if math.isfinite(p[0]) and math.isfinite(p[1])]
+    if goal_xy is not None and not (math.isfinite(goal_xy[0]) and math.isfinite(goal_xy[1])):
+        goal_xy = None
     pad = 36
     all_pts = list(trajectory_xy) + list(obstacle_pts)
     if goal_xy is not None:
@@ -217,6 +231,7 @@ def _svg_trajectory_map(
 def _svg_fsm_timeline(
     ctrl_replay: ControllerReplayResult | None,
     duration_s: float,
+    t_origin: float | None = None,
     *,
     width: int = 760,
     height: int = 86,
@@ -234,7 +249,7 @@ def _svg_fsm_timeline(
     if not transitions:
         segments = [(0.0, duration_s, ctrl_replay.final_skill_state)]
     else:
-        t0 = transitions[0].timestamp
+        t0 = transitions[0].timestamp if t_origin is None else t_origin
         segments = []
         cur_state = transitions[0].from_state.value
         cur_t = 0.0
@@ -291,11 +306,14 @@ def generate_mission_scorecard(
     telem_vx: list[float] = []
     telem_h: list[float] = []
     telem_peak_tau: list[float] = []
+    telem_peak_util: list[float] = []
     telem_fric: list[float] = []
     wd_trips = 0
     prev_wd = False
-    cmd_t: list[float] = []
-    cmd_vx: list[float] = []
+    op_cmd_t: list[float] = []
+    op_cmd_vx: list[float] = []
+    nav_cmd_t: list[float] = []
+    nav_cmd_vx: list[float] = []
     perc_traj: list[tuple[float, float]] = []
     perc_hits: list[tuple[float, float]] = []
 
@@ -315,17 +333,30 @@ def generate_mission_scorecard(
             telem_vx.append(float(math.hypot(tf.base_linvel[0], tf.base_linvel[1])))
             telem_h.append(tf.base_height)
             telem_peak_tau.append(max(abs(v) for v in tf.joint_torques))
+            telem_peak_util.append(
+                max(
+                    abs(v) / lim
+                    for v, lim in zip(tf.joint_torques, TORQUE_LIMITS, strict=True)
+                )
+            )
             telem_fric.append(tf.active_friction)
             if tf.watchdog_tripped and not prev_wd:
                 wd_trips += 1
             prev_wd = tf.watchdog_tripped
-        elif rec.topic in ("operator", "nav_cmd"):
+        elif rec.topic == "operator":
             try:
                 vc = VelocityCommand.from_bytes(rec.raw_bytes)
             except ValueError:
                 continue
-            cmd_t.append(rel_t)
-            cmd_vx.append(vc.vx)
+            op_cmd_t.append(rel_t)
+            op_cmd_vx.append(vc.vx)
+        elif rec.topic == "nav_cmd":
+            try:
+                vc = VelocityCommand.from_bytes(rec.raw_bytes)
+            except ValueError:
+                continue
+            nav_cmd_t.append(rel_t)
+            nav_cmd_vx.append(vc.vx)
         elif rec.topic == "perception":
             try:
                 pf = PerceptionFrame.from_bytes(rec.raw_bytes)
@@ -353,10 +384,11 @@ def generate_mission_scorecard(
         dist_traveled += math.hypot(traj[i][0] - traj[i - 1][0], traj[i][1] - traj[i - 1][1])
 
     peak_tau = max(telem_peak_tau) if telem_peak_tau else None
+    peak_util = max(telem_peak_util) if telem_peak_util else None
     headroom_pct = (
         None
-        if peak_tau is None
-        else max(0.0, (1.0 - peak_tau / _MAX_TORQUE_LIMIT) * 100.0)
+        if peak_util is None or not math.isfinite(peak_util)
+        else max(0.0, (1.0 - peak_util) * 100.0)
     )
 
     summary = MissionSummary(
@@ -387,20 +419,23 @@ def generate_mission_scorecard(
         "Speed Tracking & Base Height",
         [
             ("Actual |v| (m/s)", "#38bdf8", telem_t, telem_vx),
-            ("Cmd vx (m/s)", "#f59e0b", cmd_t, cmd_vx),
+            ("Nav vx (m/s)", "#f59e0b", nav_cmd_t, nav_cmd_vx),
+            ("Op vx (m/s)", "#f43f5e", op_cmd_t, op_cmd_vx),
             ("Height (m)", "#22c55e", telem_t, telem_h),
         ],
     )
     tau_svg = _svg_line_chart(
-        "Peak Joint Torque vs Calf Limit",
-        [("Peak |tau| (Nm)", "#a855f7", telem_t, telem_peak_tau)],
-        ref_line=(_MAX_TORQUE_LIMIT, "#ef4444", f"Peak limit {_MAX_TORQUE_LIMIT:.2f} Nm"),
+        "Peak Joint Torque Utilization vs Per-Joint Limit (%)",
+        [("Peak Util (%)", "#a855f7", telem_t, [u * 100.0 for u in telem_peak_util])],
+        ref_line=(100.0, "#ef4444", "100% joint limit"),
     )
-    fsm_svg = _svg_fsm_timeline(ctrl_replay, duration_s)
+    fsm_svg = _svg_fsm_timeline(ctrl_replay, duration_s, t_origin=t_first)
 
     def _fmt_opt(val: float | None, suffix: str = "") -> str:
         return "n/a" if val is None else f"{val:.2f}{suffix}"
 
+    raw_meta = header.get("metadata")
+    meta_dict = raw_meta if isinstance(raw_meta, dict) else {}
     topic_rows = "\n".join(
         f"<tr><td>{html.escape(t)}</td><td>{c:,}</td>"
         f"<td>{(c / duration_s if duration_s > 0 else 0.0):.1f} Hz</td></tr>"
@@ -408,7 +443,7 @@ def generate_mission_scorecard(
     )
     meta_rows = "\n".join(
         f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>"
-        for k, v in sorted(header.get("metadata", {}).items())
+        for k, v in sorted(meta_dict.items())
     )
     det_ctrl = (
         "n/a"

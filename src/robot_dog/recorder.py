@@ -112,6 +112,8 @@ class ZmqFlightRecorder:
         self._per_topic: dict[str, int] = {t: 0 for t in config.topics}
         self._dropped_records = 0
         self._malformed_utf8 = 0
+        self._metrics_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._writer_error: BaseException | None = None
 
         self._queue: queue.Queue[BagRecord | None] = queue.Queue(maxsize=config.queue_maxsize)
@@ -151,7 +153,8 @@ class ZmqFlightRecorder:
                 "envelope": envelope,
             }
         except UnicodeDecodeError:
-            self._malformed_utf8 += 1
+            with self._metrics_lock:
+                self._malformed_utf8 += 1
             payload = {
                 "record_type": "msg",
                 "topic": rec.topic,
@@ -175,23 +178,32 @@ class ZmqFlightRecorder:
             ) as fh:
                 fh.write(json.dumps(header, separators=(",", ":")) + "\n")
                 while True:
-                    item = self._queue.get()
+                    if self._stop_event.is_set() and self._queue.empty():
+                        break
+                    try:
+                        item = self._queue.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
                     if item is None:
+                        # Drain any remaining records pushed prior to stop.
+                        while True:
+                            try:
+                                rem = self._queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if rem is not None:
+                                fh.write(self._serialize_record(rem))
                         break
                     batch = [self._serialize_record(item)]
-                    stop_after = False
                     for _ in range(255):
                         try:
                             nxt = self._queue.get_nowait()
                         except queue.Empty:
                             break
                         if nxt is None:
-                            stop_after = True
-                            break
+                            continue
                         batch.append(self._serialize_record(nxt))
                     fh.writelines(batch)
-                    if stop_after:
-                        break
         except BaseException as exc:
             self._writer_error = exc
 
@@ -209,17 +221,31 @@ class ZmqFlightRecorder:
         except queue.Full:
             self._dropped_records += 1
 
-    def poll_once(self, timeout_ms: int = 10, *, max_per_socket: int = 512) -> int:
+    def poll_once(
+        self,
+        timeout_ms: int = 10,
+        *,
+        max_per_socket: int = 512,
+        max_total: int | None = None,
+    ) -> int:
         """Drain ready messages from all subscribed ZMQ sockets without blocking on disk."""
         if self._closed:
             raise RuntimeError("ZmqFlightRecorder is closed")
+        if self._writer_error is not None:
+            raise RuntimeError(f"Bag writer thread failed: {self._writer_error}") from (
+                self._writer_error
+            )
         events = dict(self._poller.poll(timeout_ms))
         captured = 0
         for sock, flag in events.items():
+            if max_total is not None and captured >= max_total:
+                break
             if not (flag & zmq.POLLIN):
                 continue
             topic = self._sockets[sock]
             for _ in range(max_per_socket):
+                if max_total is not None and captured >= max_total:
+                    break
                 try:
                     raw = sock.recv(flags=zmq.NOBLOCK)
                 except zmq.Again:
@@ -234,12 +260,14 @@ class ZmqFlightRecorder:
             if self.config.output_path.is_file()
             else 0
         )
+        with self._metrics_lock:
+            malformed = self._malformed_utf8
         return RecorderMetrics(
             output_path=str(self.config.output_path),
             total_records=self._total_records,
             per_topic_counts=dict(self._per_topic),
             dropped_records=self._dropped_records,
-            malformed_utf8_records=self._malformed_utf8,
+            malformed_utf8_records=malformed,
             bytes_written=size,
             duration_s=max(0.0, time.monotonic() - self._start_mono),
         )
@@ -266,11 +294,14 @@ class ZmqFlightRecorder:
                     break
                 if max_records is not None and self._total_records >= max_records:
                     break
-                self.poll_once(timeout_ms=10)
+                remaining = None if max_records is None else max_records - self._total_records
+                self.poll_once(timeout_ms=10, max_total=remaining)
         except KeyboardInterrupt:
             pass
-        # Final non-blocking drain before returning.
-        self.poll_once(timeout_ms=0)
+        # Final non-blocking drain before returning (respecting max_records if set).
+        remaining = None if max_records is None else max(0, max_records - self._total_records)
+        if remaining is None or remaining > 0:
+            self.poll_once(timeout_ms=0, max_total=remaining)
         return self.build_metrics()
 
     def close(self) -> None:
@@ -292,13 +323,11 @@ class ZmqFlightRecorder:
                 self._ctx.term()
                 self._ctx = None
         finally:
-            # Put sentinel reliably (even if queue is full, wait briefly to flush).
+            self._stop_event.set()
             if self._writer_thread.is_alive():
-                try:
-                    self._queue.put(None, timeout=2.0)
-                except queue.Full:
-                    pass
-                self._writer_thread.join(timeout=10.0)
+                self._writer_thread.join(timeout=15.0)
+            if self._writer_thread.is_alive():
+                raise RuntimeError("Bag writer thread did not finish flushing within timeout")
             if self._writer_error is not None:
                 raise RuntimeError(f"Bag writer thread failed: {self._writer_error}") from (
                     self._writer_error
@@ -336,13 +365,17 @@ def iter_bag_records(bag_path: Path | str) -> Iterator[BagRecord]:
         if not header_line:
             raise ValueError(f"Bag file is empty: {path}")
         header = json.loads(header_line)
-        if not isinstance(header, dict) or header.get("bag_version") != BAG_VERSION:
+        if (
+            not isinstance(header, dict)
+            or header.get("record_type") != "header"
+            or header.get("bag_version") != BAG_VERSION
+        ):
             raise ValueError(f"Invalid or unsupported bag header in {path}")
         for line in fh:
             if not line.strip():
                 continue
             obj = json.loads(line)
-            if obj.get("record_type") != "msg":
+            if not isinstance(obj, dict) or obj.get("record_type") != "msg":
                 continue
             if "envelope" in obj:
                 raw_bytes = str(obj["envelope"]).encode("utf-8")

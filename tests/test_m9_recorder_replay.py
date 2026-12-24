@@ -330,6 +330,94 @@ def test_five_process_sitl_record_and_deterministic_replay(tmp_path: Path) -> No
     assert html_out.is_file()
 
 
+def test_determinism_rejects_nan_and_gain_mismatch_and_null_metadata(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from robot_dog.protocol import MotorCommand
+    from robot_dog.replay import ControllerReplayResult, NavigatorReplayResult
+    from robot_dog.scorecard import _svg_fsm_timeline
+    from robot_dog.supervisor import SkillState, SkillTransition
+
+    nan_cmd = MotorCommand(
+        seq=0,
+        timestamp=0.0,
+        target_pos=DEFAULT_JOINT_ANGLES,
+        kp=(35.0,) * NUM_JOINTS,
+        kd=(0.5,) * NUM_JOINTS,
+        torque_ff=(0.0,) * NUM_JOINTS,
+        enable=True,
+    )
+    # Bypass __post_init__ to inject NaN like a corrupted replay object.
+    object.__setattr__(nan_cmd, "target_pos", (float("nan"),) * NUM_JOINTS)
+    ok_cmd = MotorCommand(
+        seq=0,
+        timestamp=0.0,
+        target_pos=DEFAULT_JOINT_ANGLES,
+        kp=(35.0,) * NUM_JOINTS,
+        kd=(0.5,) * NUM_JOINTS,
+        torque_ff=(0.0,) * NUM_JOINTS,
+        enable=True,
+    )
+    kp_diff_cmd = replace(ok_cmd, kp=(40.0,) * NUM_JOINTS)
+
+    def _c_res(cmd: MotorCommand) -> ControllerReplayResult:
+        return ControllerReplayResult(
+            bag_path="b",
+            policy_path="p",
+            sensor_frames=1,
+            replayed_motor_commands=(cmd,),
+            recorded_motor_frames=0,
+            aligned_comparisons=0,
+            max_target_diff_rad=None,
+            enable_mismatch_count=0,
+            skill_transitions=(
+                SkillTransition(
+                    timestamp=15.0,
+                    from_state=SkillState.TROT,
+                    to_state=SkillState.ESTOP,
+                    reason="test",
+                ),
+            ),
+            final_skill_state="ESTOP",
+            recovery_attempts=0,
+            recovery_successes=0,
+        )
+
+    with pytest.raises(ValueError, match="Non-finite"):
+        verify_controller_determinism(_c_res(nan_cmd), _c_res(ok_cmd))
+    assert verify_controller_determinism(_c_res(ok_cmd), _c_res(kp_diff_cmd)) == pytest.approx(5.0)
+
+    # FSM timeline anchored at t_origin=10.0 keeps initial TROT segment (10.0 -> 15.0s).
+    svg = _svg_fsm_timeline(_c_res(ok_cmd), duration_s=10.0, t_origin=10.0)
+    assert "TROT (0.00s–5.00s)" in svg
+
+    # Navigator determinism rejects NaN velocity.
+    bad_vel = VelocityCommand(seq=0, timestamp=0.0, vx=0.0, vy=0.0, yaw_rate=0.0)
+    object.__setattr__(bad_vel, "vx", float("nan"))
+    good_vel = VelocityCommand(seq=0, timestamp=0.0, vx=0.0, vy=0.0, yaw_rate=0.0)
+    nr_bad = NavigatorReplayResult("b", 1, (bad_vel,), 0, 0, None, False, 0, (), (), 0.0, 0.0)
+    nr_ok = NavigatorReplayResult("b", 1, (good_vel,), 0, 0, None, False, 0, (), (), 0.0, 0.0)
+    with pytest.raises(ValueError, match="Non-finite"):
+        verify_navigator_determinism(nr_bad, nr_ok)
+
+    # Header with "metadata": null must not crash generate_mission_scorecard.
+    bag = tmp_path / "null_meta.jsonl.gz"
+    with gzip.open(bag, "wt", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "record_type": "header",
+                    "bag_version": BAG_VERSION,
+                    "created_wall_time": 1.0,
+                    "topics": [],
+                    "metadata": None,
+                }
+            )
+            + "\n"
+        )
+    generate_mission_scorecard(bag, tmp_path / "null_meta.html")
+
+
 def test_recorder_replay_scorecard_have_zero_mujoco_imports() -> None:
     code = (
         "import sys; "

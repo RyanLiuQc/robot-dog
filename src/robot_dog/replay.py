@@ -84,6 +84,12 @@ def replay_controller(
     recover_hold_ticks: int = RECOVERY_HOLD_TICKS,
 ) -> ControllerReplayResult:
     """Replay recorded ``sensor`` / ``operator`` / ``nav_cmd`` frames deterministically."""
+    if (
+        isinstance(policy_decimation, bool)
+        or not isinstance(policy_decimation, int)
+        or policy_decimation < 1
+    ):
+        raise ValueError(f"policy_decimation must be an int >= 1, got {policy_decimation!r}")
     pol = OnnxPolicy(policy_path)
     meta_gains = validate_onnx_metadata(
         pol.metadata, expected_obs_dim=pol.obs_dim, expected_skill="locomotion"
@@ -280,12 +286,16 @@ def replay_controller(
     aligned = 0
     max_diff: float | None = None
     enable_mismatch = 0
+    seq_offset = min(recorded_motors) if (recorded_motors and 0 not in recorded_motors) else 0
     for cmd in replayed_motors:
-        rec_cmd = recorded_motors.get(cmd.seq)
+        rec_cmd = recorded_motors.get(cmd.seq + seq_offset)
         if rec_cmd is None:
             continue
         aligned += 1
-        diff = max(abs(a - b) for a, b in zip(cmd.target_pos, rec_cmd.target_pos, strict=True))
+        diffs = [abs(a - b) for a, b in zip(cmd.target_pos, rec_cmd.target_pos, strict=True)]
+        if not all(math.isfinite(d) for d in diffs):
+            raise ValueError(f"Non-finite target_pos diff at seq={cmd.seq}")
+        diff = max(diffs)
         max_diff = diff if max_diff is None else max(max_diff, diff)
         if cmd.enable != rec_cmd.enable:
             enable_mismatch += 1
@@ -335,6 +345,8 @@ def replay_navigator(
     lookahead_m: float = 0.85,
 ) -> NavigatorReplayResult:
     """Replay recorded ``perception`` frames deterministically through ``A*`` + ``DWA``."""
+    if not waypoints:
+        raise ValueError("waypoints must be non-empty")
     grid = LocalOccupancyGrid()
     wp_idx = 0
     goal_reached = False
@@ -424,12 +436,20 @@ def replay_navigator(
 
     aligned = 0
     max_vel_diff: float | None = None
+    nav_offset = min(recorded_nav) if (recorded_nav and 0 not in recorded_nav) else 0
     for cmd in replayed_cmds:
-        rc = recorded_nav.get(cmd.seq)
+        rc = recorded_nav.get(cmd.seq + nav_offset)
         if rc is None:
             continue
         aligned += 1
-        diff = max(abs(cmd.vx - rc.vx), abs(cmd.vy - rc.vy), abs(cmd.yaw_rate - rc.yaw_rate))
+        diffs = (
+            abs(cmd.vx - rc.vx),
+            abs(cmd.vy - rc.vy),
+            abs(cmd.yaw_rate - rc.yaw_rate),
+        )
+        if not all(math.isfinite(d) for d in diffs):
+            raise ValueError(f"Non-finite velocity diff at seq={cmd.seq}")
+        diff = max(diffs)
         max_vel_diff = diff if max_vel_diff is None else max(max_vel_diff, diff)
 
     occ_world = grid.occupied_world_points()
@@ -450,15 +470,35 @@ def replay_navigator(
     )
 
 
+def _checked_tuple_max_diff(
+    label: str, a: tuple[float, ...], b: tuple[float, ...], seq: int
+) -> float:
+    max_d = 0.0
+    for x, y in zip(a, b, strict=True):
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError(f"Non-finite {label} value at seq={seq}")
+        d = abs(x - y)
+        if not math.isfinite(d):
+            raise ValueError(f"Non-finite {label} diff at seq={seq}")
+        if d > max_d:
+            max_d = d
+    return max_d
+
+
 def verify_controller_determinism(a: ControllerReplayResult, b: ControllerReplayResult) -> float:
-    """Return max target-position difference (rad) across two replays (0.0 == bit-identical)."""
+    """Return max actuator command diff across two replays (0.0 == bit-identical)."""
     if len(a.replayed_motor_commands) != len(b.replayed_motor_commands):
         raise ValueError("Replay command counts differ")
     max_diff = 0.0
     for ca, cb in zip(a.replayed_motor_commands, b.replayed_motor_commands, strict=True):
         if ca.enable != cb.enable:
             raise ValueError(f"Enable mismatch at seq={ca.seq}")
-        diff = max(abs(x - y) for x, y in zip(ca.target_pos, cb.target_pos, strict=True))
+        diff = max(
+            _checked_tuple_max_diff("target_pos", ca.target_pos, cb.target_pos, ca.seq),
+            _checked_tuple_max_diff("kp", ca.kp, cb.kp, ca.seq),
+            _checked_tuple_max_diff("kd", ca.kd, cb.kd, ca.seq),
+            _checked_tuple_max_diff("torque_ff", ca.torque_ff, cb.torque_ff, ca.seq),
+        )
         if diff > max_diff:
             max_diff = diff
     return max_diff
@@ -470,7 +510,12 @@ def verify_navigator_determinism(a: NavigatorReplayResult, b: NavigatorReplayRes
         raise ValueError("Navigator replay command counts differ")
     max_diff = 0.0
     for ca, cb in zip(a.replayed_commands, b.replayed_commands, strict=True):
+        vals = (ca.vx, cb.vx, ca.vy, cb.vy, ca.yaw_rate, cb.yaw_rate)
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError(f"Non-finite velocity command at seq={ca.seq}")
         diff = max(abs(ca.vx - cb.vx), abs(ca.vy - cb.vy), abs(ca.yaw_rate - cb.yaw_rate))
+        if not math.isfinite(diff):
+            raise ValueError(f"Non-finite velocity diff at seq={ca.seq}")
         if diff > max_diff:
             max_diff = diff
     return max_diff

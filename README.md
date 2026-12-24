@@ -9,24 +9,32 @@ Designed to mirror real robotics software boundaries (like LCM/DDS on hardware q
 ```mermaid
 flowchart LR
     subgraph Cloud["Offline Cloud Training (Colab T4)"]
-        MJX["MuJoCo MJX + PPO (JAX) - parallel envs + domain rand"]
-        ONNX["Exported Policy (policy.onnx)"]
-        MJX -->|"export weights"| ONNX
+        MJX["MuJoCo MJX + Brax PPO (JAX)"]
+        Trot["trot.onnx (H=5)"]
+        Recov["recover.onnx (H=5)"]
+        MJX -->|"export weights"| Trot
+        MJX -->|"export weights"| Recov
     end
 
     subgraph Local["Local SITL Runtime (Native Python + ZeroMQ)"]
-        Plant["Plant Process (MuJoCo 1000 Hz) - physics, viewer, terrain/ice, noise, torque limits"]
-        Ctrl["Onboard Controller - state estimator (500 Hz), ONNX policy (50 Hz), watchdog"]
-        Ops["Operator & Telemetry (20 Hz) - steering, shove/ice triggers, metrics"]
+        Plant["Plant Process (MuJoCo 1000 Hz) - physics, viewer, terrain/obstacles/ice, IMU, 2D LiDAR"]
+        Ctrl["Onboard Controller (zero mujoco) - 500 Hz estimator, 50 Hz Skill FSM, ONNX policies"]
+        Nav["Autonomous Navigator (zero mujoco) - 15 Hz occupancy grid, A* + DWA"]
+        Ops["Operator Console (zero mujoco) - 20 Hz steering override, shove/ice/e-stop"]
+        Rec["Flight Recorder (async) - .jsonl.gz bags, deterministic replay, HTML/SVG scorecard"]
 
-        Plant -->|"SensorState (500 Hz, tcp:5555)"| Ctrl
-        Ctrl -->|"MotorCommand (500 Hz, tcp:5556)"| Plant
-        Ops -->|"VelocityCommand (20 Hz, tcp:5557)"| Ctrl
-        Ops -->|"DisturbanceCommand (tcp:5559)"| Plant
-        Plant -.->|"TelemetryFrame (20 Hz, tcp:5558)"| Ops
+        Plant -->|"SensorState (500 Hz, :5555)"| Ctrl
+        Ctrl -->|"MotorCommand (500 Hz, :5556)"| Plant
+        Plant -->|"PerceptionFrame (15 Hz, :5560)"| Nav
+        Nav -->|"VelocityCommand (:5561)"| Ctrl
+        Ops -->|"VelocityCommand override (:5557)"| Ctrl
+        Ops -->|"DisturbanceCommand (:5559)"| Plant
+        Plant -.->|"TelemetryFrame (20 Hz, :5558)"| Ops
+        Plant -.->|"all ZMQ topics (passive)"| Rec
     end
 
-    ONNX -->|"load file"| Ctrl
+    Trot -->|"load file"| Ctrl
+    Recov -->|"load file"| Ctrl
 ```
 
 ## Key Engineering Design
@@ -78,6 +86,13 @@ Or launch the **4-process autonomous LiDAR obstacle-avoidance demo** (`Plant` + 
 
 ```bash
 .venv/bin/mjpython scripts/run_sitl.py --terrain obstacles --navigate --goal 5.0 0.0
+```
+
+Record a full mission flight bag and generate an offline deterministic replay + HTML/SVG scorecard:
+
+```bash
+.venv/bin/mjpython scripts/run_sitl.py --terrain obstacles --navigate --duration-s 10 --record bags/demo_mission.jsonl.gz
+.venv/bin/python scripts/replay_scorecard.py --bag bags/demo_mission.jsonl.gz --html-out reports/demo_scorecard.html
 ```
 
 ## Cloud GPU Training (Colab T4 + MJX)
@@ -152,6 +167,17 @@ Evaluates closed-loop simulated 2D LiDAR (`72` rays, `15 Hz`, static world geoms
 | Path Efficiency (`straight / actual`) | **0.95** |
 | Planner Latency (P50 / P99) | **2.07 / 7.45 ms** |
 
+### Flight Recorder, Deterministic Replay & Scorecard (5-Process SITL)
+
+Passively records all 7 ZeroMQ topics on a dedicated async gzip writer thread (zero blocking I/O on the 500 Hz loop), replays `OnboardController` and `AutonomousNavigator` offline without `mujoco` or wall-clock timing, and emits a zero-dependency HTML/SVG mission scorecard (`reports/demo_scorecard.html`).
+
+| Metric | Measured Result (`10 s` autonomous obstacle run) |
+| :--- | :---: |
+| Frames recorded (`.jsonl.gz`) | **`10,404`** (`2.2 MB`, **`0` dropped**) |
+| Plant loop jitter with recorder active | mean `0.525 ms` / P99 `1.118 ms` (`0.06%` missed, `0` wd trips) |
+| Offline Controller replay determinism | **PASS (`0.000000 rad` max diff)** |
+| Offline Navigator replay determinism | **PASS (`0.000000 m/s` max diff)** |
+
 ## Roadmap
 
 - [x] **M1:** Repository scaffold, Unitree Go2 Menagerie assets, shared config, and typed ZeroMQ contracts (`Plant` <-> `Controller` <-> `Operator`).
@@ -162,7 +188,7 @@ Evaluates closed-loop simulated 2D LiDAR (`72` rays, `15 Hz`, static world geoms
 - [x] **M6:** Agile history-conditioned trotting policy (5-frame obs history, Colab T4 MJX reward overhaul, `go2_policy_trot.onnx` verified at `0.132 m/s` flat `vx RMSE`, 100% survival, `Max |JAX - ONNX| = 0.000002`).
 - [x] **M7:** Hierarchical Skill Supervisor FSM (`IDLE ↔ TROT ↔ RECOVER ↔ ESTOP`) + dedicated Colab T4 fall-recovery (`get-up`) ONNX policy (`100%` side-fall recovery in `0.87–1.06 s`, smooth `200 ms` handoff).
 - [x] **M8:** Autonomous `Navigator` 4th ZMQ process (simulated 2D LiDAR + noisy pose, local occupancy grid, `A*` + `DWA` obstacle avoidance; `100%` goal completion & `100%` zero-collision across 5 seeds).
-- [ ] **M9:** Zero-drop ZMQ Flight Recorder (`.jsonl.gz` bags), deterministic offline replay harness, and automated HTML/PNG mission scorecard generator.
+- [x] **M9:** Zero-drop ZMQ Flight Recorder (`.jsonl.gz` bags), deterministic offline replay harness (`0.000000` diff), and self-contained HTML/SVG mission scorecard generator.
 
 ## Attribution
 

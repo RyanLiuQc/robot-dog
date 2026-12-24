@@ -23,7 +23,7 @@ def main() -> None:
     parser.add_argument("--bag", type=Path, required=True, help="Input .jsonl.gz flight bag")
     parser.add_argument("--policy", type=Path, default=None, help="Locomotion ONNX policy")
     parser.add_argument("--recover", type=Path, default=None, help="Optional recovery ONNX policy")
-    parser.add_argument("--goal", type=float, nargs=2, default=(5.0, 0.0), metavar=("X", "Y"))
+    parser.add_argument("--goal", type=float, nargs=2, default=None, metavar=("X", "Y"))
     parser.add_argument(
         "--html-out",
         type=Path,
@@ -34,10 +34,13 @@ def main() -> None:
     args = parser.parse_args()
 
     header = read_bag_header(args.bag)
+    raw_meta = header.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+
     policy_path = args.policy
     if policy_path is None:
-        meta_pol = header.get("metadata", {}).get("policy_path")
-        if meta_pol and Path(meta_pol).is_file():
+        meta_pol = meta.get("policy_path")
+        if isinstance(meta_pol, str) and meta_pol and Path(meta_pol).is_file():
             policy_path = Path(meta_pol)
         elif (MODELS_DIR / "go2_policy_trot.onnx").is_file():
             policy_path = MODELS_DIR / "go2_policy_trot.onnx"
@@ -46,13 +49,20 @@ def main() -> None:
 
     recover_path = args.recover
     if recover_path is None:
-        meta_rec = header.get("metadata", {}).get("recover_policy_path")
-        if meta_rec and Path(meta_rec).is_file():
-            recover_path = Path(meta_rec)
+        if "recover_policy_path" in meta:
+            meta_rec = meta["recover_policy_path"]
+            if isinstance(meta_rec, str) and meta_rec and Path(meta_rec).is_file():
+                recover_path = Path(meta_rec)
         elif (MODELS_DIR / "go2_policy_recover.onnx").is_file():
             recover_path = MODELS_DIR / "go2_policy_recover.onnx"
 
-    goal_xy = (float(args.goal[0]), float(args.goal[1]))
+    if args.goal is not None:
+        goal_xy = (float(args.goal[0]), float(args.goal[1]))
+    elif isinstance(meta.get("goal_xy"), str) and "," in meta["goal_xy"]:
+        gx_s, gy_s = meta["goal_xy"].split(",", 1)
+        goal_xy = (float(gx_s), float(gy_s))
+    else:
+        goal_xy = (5.0, 0.0)
 
     ctrl_a = replay_controller(args.bag, policy_path, recover_policy_path=recover_path)
     ctrl_b = replay_controller(args.bag, policy_path, recover_policy_path=recover_path)
@@ -78,7 +88,9 @@ def main() -> None:
     )
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
+        args.json_out.write_text(
+            json.dumps(asdict(summary), indent=2, allow_nan=False), encoding="utf-8"
+        )
 
     print(
         f"Scorecard written: {args.html_out} | records={summary.total_records:,} | "
