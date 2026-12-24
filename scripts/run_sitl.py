@@ -64,6 +64,23 @@ def _navigator_process(
         nav.run(stop_event=stop_event)
 
 
+def _recorder_process(
+    endpoints: ZmqEndpoints,
+    record_path: str,
+    metadata: dict[str, str],
+    stop_event: MpEvent,
+) -> None:
+    from robot_dog.recorder import RecorderConfig, ZmqFlightRecorder
+
+    cfg = RecorderConfig(output_path=Path(record_path), endpoints=endpoints, metadata=metadata)
+    with ZmqFlightRecorder(cfg) as rec:
+        metrics = rec.run(stop_event=stop_event)
+    print(
+        f"[run_sitl] Recorded {metrics.total_records:,} frames to {metrics.output_path} "
+        f"(dropped={metrics.dropped_records})"
+    )
+
+
 def _scripted_operator_process(
     endpoints: ZmqEndpoints,
     stop_event: MpEvent,
@@ -166,6 +183,12 @@ def main() -> None:
     parser.add_argument(
         "--scripted", action="store_true", help="Run scripted Operator demo process"
     )
+    parser.add_argument(
+        "--record",
+        type=Path,
+        default=None,
+        help="Optional .jsonl.gz flight bag path for passive ZMQ recording",
+    )
     parser.add_argument("--duration-s", type=float, default=None, help="Optional max runtime (s)")
     parser.add_argument("--kp", type=float, default=None)
     parser.add_argument("--kd", type=float, default=None)
@@ -256,6 +279,21 @@ def main() -> None:
                 args=(endpoints, stop_event),
                 daemon=True,
             )
+        rec_proc: multiprocessing.Process | None = None
+        if args.record is not None:
+            rec_meta = {
+                "terrain": args.terrain,
+                "policy_path": str(policy_path),
+                "recover_policy_path": "" if recover_path is None else str(recover_path),
+                "navigate": "1" if args.navigate else "0",
+                "goal_xy": f"{goal_xy[0]},{goal_xy[1]}",
+            }
+            print(f"[run_sitl] Flight Recorder -> {args.record}")
+            rec_proc = multiprocessing.Process(
+                target=_recorder_process,
+                args=(endpoints, str(args.record), rec_meta, stop_event),
+                daemon=True,
+            )
 
         max_ticks = None if args.duration_s is None else max(1, round(args.duration_s / CONTROL_DT))
         plant_cfg = PlantConfig(
@@ -267,6 +305,9 @@ def main() -> None:
             headless=args.headless,
         )
         try:
+            if rec_proc is not None:
+                rec_proc.start()
+                time.sleep(0.08)
             ctrl_proc.start()
             if nav_proc is not None:
                 nav_proc.start()
@@ -285,6 +326,7 @@ def main() -> None:
             _stop_child(ops_proc)
             _stop_child(nav_proc)
             _stop_child(ctrl_proc)
+            _stop_child(rec_proc)
 
 
 if __name__ == "__main__":

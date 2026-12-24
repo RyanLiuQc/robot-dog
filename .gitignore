@@ -7,4 +7,6 @@ __pycache__/
 *.egg-info/
 models/*.onnx
 models/*.npz
+bags/
+reports/
 .DS_Store
