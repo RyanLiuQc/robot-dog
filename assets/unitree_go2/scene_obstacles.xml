@@ -1,0 +1,38 @@
+<mujoco model="go2 obstacles scene">
+  <include file="go2.xml"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="-130" elevation="-20"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+      markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
+    <material name="obstacle_mat" rgba="0.90 0.38 0.18 1.0"/>
+    <material name="goal_mat" rgba="0.15 0.82 0.45 0.65"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 2.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+    <geom name="goal_marker" type="cylinder" size="0.35 0.005" pos="5.0 0.0 0.005"
+      material="goal_mat" contype="0" conaffinity="0"/>
+
+    <geom name="obs_00" type="cylinder" size="0.22 0.45" pos="10 10 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_01" type="cylinder" size="0.22 0.45" pos="10 12 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_02" type="cylinder" size="0.22 0.45" pos="10 14 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_03" type="cylinder" size="0.22 0.45" pos="12 10 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_04" type="cylinder" size="0.22 0.45" pos="12 12 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_05" type="cylinder" size="0.22 0.45" pos="12 14 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_06" type="cylinder" size="0.22 0.45" pos="14 10 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_07" type="cylinder" size="0.22 0.45" pos="14 12 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_08" type="cylinder" size="0.22 0.45" pos="14 14 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_09" type="cylinder" size="0.22 0.45" pos="16 10 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_10" type="cylinder" size="0.22 0.45" pos="16 12 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+    <geom name="obs_11" type="cylinder" size="0.22 0.45" pos="16 14 0.45" material="obstacle_mat" contype="1" conaffinity="1"/>
+  </worldbody>
+</mujoco>

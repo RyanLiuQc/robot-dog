@@ -52,6 +52,18 @@ def _controller_process(
         ctrl.run(stop_event=stop_event)
 
 
+def _navigator_process(
+    endpoints: ZmqEndpoints,
+    goal_xy: tuple[float, float],
+    stop_event: MpEvent,
+) -> None:
+    from robot_dog.navigator import AutonomousNavigator, NavigatorConfig
+
+    cfg = NavigatorConfig(endpoints=endpoints, waypoints=(goal_xy,))
+    with AutonomousNavigator(cfg) as nav:
+        nav.run(stop_event=stop_event)
+
+
 def _scripted_operator_process(
     endpoints: ZmqEndpoints,
     stop_event: MpEvent,
@@ -143,7 +155,13 @@ def main() -> None:
     )
     parser.add_argument("--no-recover", action="store_true", help="Disable fall-recovery policy")
     parser.add_argument("--standing", action="store_true", help="Force standing fallback policy")
-    parser.add_argument("--terrain", choices=("flat", "rough"), default="flat")
+    parser.add_argument("--terrain", choices=("flat", "rough", "obstacles"), default="flat")
+    parser.add_argument(
+        "--navigate",
+        action="store_true",
+        help="Launch autonomous LiDAR Navigator 4th ZMQ process",
+    )
+    parser.add_argument("--goal", type=float, nargs=2, default=(5.0, 0.0), metavar=("X", "Y"))
     parser.add_argument("--headless", action="store_true")
     parser.add_argument(
         "--scripted", action="store_true", help="Run scripted Operator demo process"
@@ -156,6 +174,8 @@ def main() -> None:
     parser.add_argument("--operator-port", type=int, default=5557)
     parser.add_argument("--telemetry-port", type=int, default=5558)
     parser.add_argument("--disturbance-port", type=int, default=5559)
+    parser.add_argument("--perception-port", type=int, default=5560)
+    parser.add_argument("--nav-cmd-port", type=int, default=5561)
     args = parser.parse_args()
 
     if args.duration_s is not None and (
@@ -163,7 +183,7 @@ def main() -> None:
     ):
         raise SystemExit("--duration-s must be a positive finite number")
 
-    # Import PlantServer inside main() so spawned Controller/Operator children skip mujoco.
+    # Import PlantServer inside main() so spawned Controller/Operator/Navigator skip mujoco.
     from robot_dog.plant import PlantConfig, PlantServer
 
     endpoints = ZmqEndpoints.from_ports(
@@ -172,7 +192,10 @@ def main() -> None:
         args.operator_port,
         args.telemetry_port,
         args.disturbance_port,
+        perception_port=args.perception_port,
+        nav_cmd_port=args.nav_cmd_port,
     )
+    goal_xy = (float(args.goal[0]), float(args.goal[1]))
     with tempfile.TemporaryDirectory() as tmp_dir:
         policy_path, is_fallback = _resolve_policy(args.policy, args.standing, Path(tmp_dir))
         recover_path = _resolve_recover_policy(
@@ -218,6 +241,14 @@ def main() -> None:
             ),
             daemon=True,
         )
+        nav_proc: multiprocessing.Process | None = None
+        if args.navigate:
+            print(f"[run_sitl] Navigator enabled -> goal={goal_xy}")
+            nav_proc = multiprocessing.Process(
+                target=_navigator_process,
+                args=(endpoints, goal_xy, stop_event),
+                daemon=True,
+            )
         ops_proc: multiprocessing.Process | None = None
         if args.scripted:
             ops_proc = multiprocessing.Process(
@@ -230,11 +261,15 @@ def main() -> None:
         plant_cfg = PlantConfig(
             endpoints=endpoints,
             terrain=args.terrain,
+            enable_perception=args.navigate,
+            goal_xy=goal_xy,
             realtime=True,
             headless=args.headless,
         )
         try:
             ctrl_proc.start()
+            if nav_proc is not None:
+                nav_proc.start()
             if ops_proc is not None:
                 ops_proc.start()
             with PlantServer(plant_cfg) as plant:
@@ -248,6 +283,7 @@ def main() -> None:
         finally:
             stop_event.set()
             _stop_child(ops_proc)
+            _stop_child(nav_proc)
             _stop_child(ctrl_proc)
 
 

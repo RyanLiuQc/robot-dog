@@ -326,6 +326,59 @@ class TelemetryFrame(_JsonMessage):
         return cls(**data)
 
 
+@dataclass(frozen=True)
+class PerceptionFrame(_JsonMessage):
+    """2D LiDAR range scan + noisy VIO/SLAM pose proxy (Plant -> Navigator ONLY)."""
+
+    MSG_TYPE: ClassVar[str] = "perception_frame"
+
+    seq: int
+    sim_time: float
+    wall_time: float
+    pose_xy: tuple[float, float]
+    pose_yaw: float
+    vel_xy: tuple[float, float]
+    lidar_angle_min: float
+    lidar_angle_increment: float
+    lidar_max_range: float
+    lidar_ranges: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "seq", _require_nonneg_int("seq", self.seq))
+        object.__setattr__(self, "sim_time", _require_finite_float("sim_time", self.sim_time))
+        object.__setattr__(self, "wall_time", _require_finite_float("wall_time", self.wall_time))
+        object.__setattr__(self, "pose_xy", _require_float_tuple("pose_xy", self.pose_xy, 2))
+        object.__setattr__(self, "pose_yaw", _require_finite_float("pose_yaw", self.pose_yaw))
+        object.__setattr__(self, "vel_xy", _require_float_tuple("vel_xy", self.vel_xy, 2))
+        object.__setattr__(
+            self,
+            "lidar_angle_min",
+            _require_finite_float("lidar_angle_min", self.lidar_angle_min),
+        )
+        inc = _require_finite_float("lidar_angle_increment", self.lidar_angle_increment)
+        if inc <= 0.0:
+            raise ValueError(f"lidar_angle_increment must be > 0, got {inc}")
+        object.__setattr__(self, "lidar_angle_increment", inc)
+        max_r = _require_finite_float("lidar_max_range", self.lidar_max_range)
+        if max_r <= 0.0:
+            raise ValueError(f"lidar_max_range must be > 0, got {max_r}")
+        object.__setattr__(self, "lidar_max_range", max_r)
+        if (
+            isinstance(self.lidar_ranges, (str, bytes))
+            or not isinstance(self.lidar_ranges, (tuple, list))
+            or not (4 <= len(self.lidar_ranges) <= 360)
+        ):
+            raise ValueError("lidar_ranges must be a sequence with length in [4, 360]")
+        ranges = _require_float_tuple("lidar_ranges", self.lidar_ranges, len(self.lidar_ranges))
+        if any(r < 0.0 or r > max_r for r in ranges):
+            raise ValueError(f"lidar_ranges entries must lie in [0.0, {max_r}]")
+        object.__setattr__(self, "lidar_ranges", ranges)
+
+    @classmethod
+    def _from_data_dict(cls, data: dict[str, Any]) -> PerceptionFrame:
+        return cls(**data)
+
+
 class ZmqPublisher:
     """Thin context-managed ZeroMQ PUB socket with single-frame payloads."""
 

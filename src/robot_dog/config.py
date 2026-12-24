@@ -16,6 +16,7 @@ GO2_DIR: Path = ASSETS_DIR / "unitree_go2"
 GO2_MODEL_XML: Path = GO2_DIR / "go2.xml"
 GO2_SCENE_XML: Path = GO2_DIR / "scene.xml"
 GO2_ROUGH_SCENE_XML: Path = GO2_DIR / "scene_rough.xml"
+GO2_OBSTACLES_SCENE_XML: Path = GO2_DIR / "scene_obstacles.xml"
 GO2_MJX_SCENE_XML: Path = GO2_DIR / "scene_mjx.xml"
 MODELS_DIR: Path = REPO_ROOT / "models"
 
@@ -124,17 +125,28 @@ DEFAULT_MOTOR_ADDR: str = "tcp://127.0.0.1:5556"
 DEFAULT_OPERATOR_ADDR: str = "tcp://127.0.0.1:5557"
 DEFAULT_TELEMETRY_ADDR: str = "tcp://127.0.0.1:5558"
 DEFAULT_DISTURBANCE_ADDR: str = "tcp://127.0.0.1:5559"
+DEFAULT_PERCEPTION_ADDR: str = "tcp://127.0.0.1:5560"
+DEFAULT_NAV_CMD_ADDR: str = "tcp://127.0.0.1:5561"
+
+# 2D LiDAR perception rate and geometry (Plant -> Navigator)
+PERCEPTION_DT: float = 1.0 / 15.0  # ~15 Hz
+PERCEPTION_DECIMATION: int = 33  # 500 Hz / 33 ~= 15.15 Hz
+LIDAR_NUM_RAYS: int = 72
+LIDAR_MIN_RANGE_M: float = 0.15
+LIDAR_MAX_RANGE_M: float = 8.0
 
 
 @dataclass(frozen=True)
 class ZmqEndpoints:
-    """ZeroMQ endpoint bundle shared by Plant, Controller, and Operator."""
+    """ZeroMQ endpoint bundle shared by Plant, Controller, Operator, and Navigator."""
 
     sensor_addr: str = DEFAULT_SENSOR_ADDR
     motor_addr: str = DEFAULT_MOTOR_ADDR
     operator_addr: str = DEFAULT_OPERATOR_ADDR
     telemetry_addr: str = DEFAULT_TELEMETRY_ADDR
     disturbance_addr: str = DEFAULT_DISTURBANCE_ADDR
+    perception_addr: str = DEFAULT_PERCEPTION_ADDR
+    nav_cmd_addr: str = DEFAULT_NAV_CMD_ADDR
 
     @classmethod
     def from_ports(
@@ -145,12 +157,27 @@ class ZmqEndpoints:
         telemetry_port: int,
         disturbance_port: int,
         host: str = "127.0.0.1",
+        *,
+        perception_port: int | None = None,
+        nav_cmd_port: int | None = None,
     ) -> ZmqEndpoints:
         """Build localhost endpoints from explicit ports (useful for isolated tests)."""
+        p_port = (
+            (0 if disturbance_port == 0 else disturbance_port + 1)
+            if perception_port is None
+            else perception_port
+        )
+        n_port = (
+            (0 if disturbance_port == 0 else disturbance_port + 2)
+            if nav_cmd_port is None
+            else nav_cmd_port
+        )
         return cls(
             sensor_addr=f"tcp://{host}:{sensor_port}",
             motor_addr=f"tcp://{host}:{motor_port}",
             operator_addr=f"tcp://{host}:{operator_port}",
             telemetry_addr=f"tcp://{host}:{telemetry_port}",
             disturbance_addr=f"tcp://{host}:{disturbance_port}",
+            perception_addr=f"tcp://{host}:{p_port}",
+            nav_cmd_addr=f"tcp://{host}:{n_port}",
         )

@@ -21,6 +21,7 @@ from robot_dog.config import (
     JOINT_NAMES,
     MAX_TILT_RAD,
     NUM_JOINTS,
+    PERCEPTION_DECIMATION,
     PHYSICS_SUBSTEPS,
     POLICY_DECIMATION,
     RECOVERY_HOLD_TICKS,
@@ -33,6 +34,13 @@ from robot_dog.estimator import (
     StateEstimator,
     quat_to_projected_gravity,
     tilt_from_projected_gravity,
+)
+from robot_dog.lidar import LidarSensorSuite
+from robot_dog.navigator import (
+    LocalOccupancyGrid,
+    astar_plan,
+    dwa_select_velocity,
+    select_lookahead,
 )
 from robot_dog.policy import OnnxPolicy, action_to_target_pos
 from robot_dog.protocol import MotorCommand
@@ -734,3 +742,317 @@ def format_recovery_markdown_table(report: RecoveryBenchmarkReport) -> str:
             f"{sc.final_base_height:.3f} m |"
         )
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class NavigationBenchmarkReport:
+    """Multi-seed autonomous LiDAR obstacle-course navigation benchmark summary."""
+
+    trot_policy_path: str
+    recover_policy_path: str | None
+    seeds: int
+    goal_xy: tuple[float, float]
+    max_episode_s: float
+    goal_completion_rate: float
+    zero_collision_rate: float
+    survival_rate: float
+    mean_time_to_goal_s: float | None
+    mean_path_efficiency: float | None
+    plan_p50_ms: float
+    plan_p99_ms: float
+
+
+def _run_navigation_episode(
+    trot_policy: OnnxPolicy,
+    recover_policy: OnnxPolicy | None,
+    *,
+    seed: int,
+    goal_xy: tuple[float, float],
+    max_episode_s: float,
+    trot_kp: float,
+    trot_kd: float,
+    rec_kp: float,
+    rec_kd: float,
+    noise_enabled: bool,
+    sensor_delay_steps: int,
+    goal_tolerance_m: float,
+) -> dict[str, Any]:
+    import time
+
+    model, data = load_terrain_scene("obstacles", seed=seed, goal_xy=goal_xy, timestep=SIM_DT)
+    obs_geom_ids = {
+        gid
+        for gid in range(model.ngeom)
+        if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or "").startswith("obs_")
+    }
+    qpos_adrs = np.asarray(
+        [
+            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+            for n in JOINT_NAMES
+        ],
+        dtype=np.intp,
+    )
+    dof_adrs = np.asarray(
+        [
+            int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+            for n in JOINT_NAMES
+        ],
+        dtype=np.intp,
+    )
+
+    sensors = ProprioceptiveSensorSuite(model, noise=NoiseConfig(enabled=noise_enabled), seed=seed)
+    delay = LatencyBuffer(delay_steps=sensor_delay_steps)
+    lidar = LidarSensorSuite(model, seed=seed)
+    grid = LocalOccupancyGrid()
+    estimator = StateEstimator(ema_alpha=1.0, max_tilt_rad=MAX_TILT_RAD)
+    trot_hist = ObsHistoryBuffer(history_len=trot_policy.obs_history_len)
+    rec_hist = (
+        ObsHistoryBuffer(history_len=recover_policy.obs_history_len)
+        if recover_policy is not None
+        else None
+    )
+    handoff_ticks = max(0, round(SKILL_HANDOFF_DURATION_S / CONTROL_DT))
+    supervisor = SkillSupervisor(
+        SupervisorConfig(
+            has_recovery_policy=recover_policy is not None,
+            fall_tilt_rad=MAX_TILT_RAD,
+            recover_hold_ticks=RECOVERY_HOLD_TICKS,
+            max_recovery_s=RECOVERY_MAX_DURATION_S,
+            handoff_ticks=handoff_ticks,
+        )
+    )
+    smoother = TargetSmoother(handoff_ticks=handoff_ticks)
+    bank = ActuatorBank()
+
+    last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+    target_pos = DEFAULT_JOINT_ANGLES
+    active_kp, active_kd = float(trot_kp), float(trot_kd)
+    last_out_target = DEFAULT_JOINT_ANGLES
+    last_out_kp, last_out_kd = float(trot_kp), float(trot_kd)
+    zero_ff = (0.0,) * NUM_JOINTS
+    cmd_vel = (0.0, 0.0, 0.0)
+    force_policy = True
+    plan_times_ms: list[float] = []
+
+    prev_xy = (float(data.qpos[0]), float(data.qpos[1]))
+    straight_dist = max(1e-6, math.hypot(goal_xy[0] - prev_xy[0], goal_xy[1] - prev_xy[1]))
+    path_len = 0.0
+    collided = False
+    goal_reached = False
+    survived = True
+    time_to_goal_s: float | None = None
+
+    total_ticks = max(1, round(max_episode_s / CONTROL_DT))
+    for tick in range(total_ticks):
+        now = tick * CONTROL_DT
+        if tick % PERCEPTION_DECIMATION == 0:
+            scan = lidar.read(data, seq=tick // PERCEPTION_DECIMATION, wall_time=now)
+            t0 = time.perf_counter()
+            hit_pts = grid.update_scan(scan)
+            costmap = grid.build_costmap()
+            path = astar_plan(grid, costmap, scan.pose_xy, goal_xy)
+            lookahead = select_lookahead(path, scan.pose_xy, goal_xy)
+            cmd_vel = dwa_select_velocity(
+                scan.pose_xy,
+                scan.pose_yaw,
+                cmd_vel,
+                lookahead,
+                goal_xy,
+                hit_pts,
+                goal_tolerance_m=goal_tolerance_m,
+            )
+            plan_times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        raw_sensor = sensors.read(data, seq=tick, wall_time=now)
+        delayed = delay.push_and_pop(raw_sensor)
+        obs_cmd = (0.0, 0.0, 0.0) if supervisor.state == SkillState.RECOVER else cmd_vel
+        est = estimator.update(delayed, obs_cmd, last_action)
+        new_skill, switched = supervisor.update(
+            now=now,
+            tilt_rad=est.tilt_rad,
+            gyro_norm=float(np.linalg.norm(est.gyro)),
+            is_fallen=est.is_fallen,
+            cmd_vel=cmd_vel,
+            emergency_stop=False,
+        )
+        safe = new_skill != SkillState.ESTOP
+
+        if switched:
+            smoother.start_blend(last_out_target, last_out_kp, last_out_kd)
+            last_action = np.zeros(ACTION_DIM, dtype=np.float32)
+            force_policy = True
+            active_obs = est.obs.copy()
+            active_obs[9 + 2 * NUM_JOINTS :] = 0.0
+            if new_skill == SkillState.RECOVER and rec_hist is not None:
+                rec_hist.reset()
+                active_kp, active_kd = float(rec_kp), float(rec_kd)
+                active_obs[6:9] = (0.0, 0.0, 0.0)
+            else:
+                trot_hist.reset()
+                active_kp, active_kd = float(trot_kp), float(trot_kd)
+                active_obs[6:9] = cmd_vel
+        else:
+            active_obs = est.obs
+
+        if safe and (force_policy or tick % POLICY_DECIMATION == 0):
+            if (
+                new_skill == SkillState.RECOVER
+                and recover_policy is not None
+                and rec_hist is not None
+            ):
+                pol, hist = recover_policy, rec_hist
+            else:
+                pol, hist = trot_policy, trot_hist
+            last_action = pol.infer(hist.push(active_obs))
+            target_pos = action_to_target_pos(
+                last_action, action_scale=pol.action_scale, action_clip=pol.action_clip
+            )
+            force_policy = False
+
+        out_target, out_kp, out_kd = (
+            smoother.apply(target_pos, active_kp, active_kd)
+            if safe
+            else (target_pos, active_kp, active_kd)
+        )
+        last_out_target = out_target
+        last_out_kp, last_out_kd = out_kp, out_kd
+
+        motor_cmd = MotorCommand(
+            seq=tick,
+            timestamp=now,
+            target_pos=out_target,
+            kp=(out_kp,) * NUM_JOINTS,
+            kd=(out_kd,) * NUM_JOINTS,
+            torque_ff=zero_ff,
+            enable=safe,
+        )
+        for _ in range(PHYSICS_SUBSTEPS):
+            q = data.qpos[qpos_adrs]
+            dq = data.qvel[dof_adrs]
+            torques = bank.compute_torques(q, dq, motor_cmd, watchdog_ok=True)
+            data.ctrl[:] = torques
+            mujoco.mj_step(model, data)
+
+        if not (np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))):
+            survived = False
+            break
+
+        for ci in range(int(data.ncon)):
+            c = data.contact[ci]
+            if int(c.geom1) in obs_geom_ids or int(c.geom2) in obs_geom_ids:
+                collided = True
+                break
+
+        cur_xy = (float(data.qpos[0]), float(data.qpos[1]))
+        path_len += math.hypot(cur_xy[0] - prev_xy[0], cur_xy[1] - prev_xy[1])
+        prev_xy = cur_xy
+
+        if math.hypot(goal_xy[0] - cur_xy[0], goal_xy[1] - cur_xy[1]) <= goal_tolerance_m:
+            goal_reached = True
+            time_to_goal_s = now
+            break
+
+        if not safe and supervisor.state == SkillState.ESTOP:
+            survived = False
+            break
+
+    eff_straight = max(1e-6, straight_dist - goal_tolerance_m)
+    return {
+        "goal_reached": goal_reached,
+        "collided": collided,
+        "survived": survived,
+        "time_to_goal_s": time_to_goal_s,
+        "efficiency": (eff_straight / max(eff_straight, path_len)) if goal_reached else None,
+        "plan_times_ms": plan_times_ms,
+    }
+
+
+def evaluate_navigation_benchmark(
+    trot_policy_path: Path | str,
+    *,
+    recover_policy_path: Path | str | None = None,
+    seeds: int = 5,
+    goal_xy: tuple[float, float] = (5.0, 0.0),
+    max_episode_s: float = 22.0,
+    noise_enabled: bool = True,
+    sensor_delay_steps: int = 1,
+    goal_tolerance_m: float = 0.45,
+) -> NavigationBenchmarkReport:
+    """Evaluate closed-loop LiDAR + A* + DWA navigation across obstacle-course seeds."""
+    if isinstance(seeds, bool) or not isinstance(seeds, int) or seeds < 1:
+        raise ValueError(f"seeds must be an int >= 1, got {seeds!r}")
+    trot_pol = OnnxPolicy(trot_policy_path)
+    trot_gains = validate_onnx_metadata(
+        trot_pol.metadata, expected_obs_dim=trot_pol.obs_dim, expected_skill="locomotion"
+    )
+    trot_kp = trot_gains.get("kp", DEFAULT_KP)
+    trot_kd = trot_gains.get("kd", DEFAULT_KD)
+
+    rec_pol: OnnxPolicy | None = None
+    rec_kp, rec_kd = trot_kp, trot_kd
+    if recover_policy_path is not None:
+        rec_pol = OnnxPolicy(recover_policy_path)
+        rec_gains = validate_onnx_metadata(
+            rec_pol.metadata, expected_obs_dim=rec_pol.obs_dim, expected_skill="recover"
+        )
+        rec_kp = rec_gains.get("kp", trot_kp)
+        rec_kd = rec_gains.get("kd", trot_kd)
+
+    trials = [
+        _run_navigation_episode(
+            trot_pol,
+            rec_pol,
+            seed=seed,
+            goal_xy=goal_xy,
+            max_episode_s=max_episode_s,
+            trot_kp=trot_kp,
+            trot_kd=trot_kd,
+            rec_kp=rec_kp,
+            rec_kd=rec_kd,
+            noise_enabled=noise_enabled,
+            sensor_delay_steps=sensor_delay_steps,
+            goal_tolerance_m=goal_tolerance_m,
+        )
+        for seed in range(seeds)
+    ]
+    all_plans = [t for tr in trials for t in tr["plan_times_ms"]]
+    ttg = [tr["time_to_goal_s"] for tr in trials if tr["time_to_goal_s"] is not None]
+    eff = [tr["efficiency"] for tr in trials if tr["efficiency"] is not None]
+    return NavigationBenchmarkReport(
+        trot_policy_path=str(trot_policy_path),
+        recover_policy_path=None if recover_policy_path is None else str(recover_policy_path),
+        seeds=seeds,
+        goal_xy=goal_xy,
+        max_episode_s=float(max_episode_s),
+        goal_completion_rate=float(np.mean([1.0 if tr["goal_reached"] else 0.0 for tr in trials])),
+        zero_collision_rate=float(np.mean([0.0 if tr["collided"] else 1.0 for tr in trials])),
+        survival_rate=float(np.mean([1.0 if tr["survived"] else 0.0 for tr in trials])),
+        mean_time_to_goal_s=float(np.mean(ttg)) if ttg else None,
+        mean_path_efficiency=float(np.mean(eff)) if eff else None,
+        plan_p50_ms=float(np.percentile(all_plans, 50)) if all_plans else 0.0,
+        plan_p99_ms=float(np.percentile(all_plans, 99)) if all_plans else 0.0,
+    )
+
+
+def format_navigation_markdown_table(report: NavigationBenchmarkReport) -> str:
+    """Format a ``NavigationBenchmarkReport`` into a compact Markdown table."""
+    ttg = "n/a" if report.mean_time_to_goal_s is None else f"{report.mean_time_to_goal_s:.2f} s"
+    eff = "n/a" if report.mean_path_efficiency is None else f"{report.mean_path_efficiency:.2f}"
+    return "\n".join(
+        [
+            "| Metric | Result |",
+            "| :--- | :---: |",
+            (
+                f"| Goal Completion (`{report.seeds}` seeds) | "
+                f"{report.goal_completion_rate * 100:.0f}% |"
+            ),
+            f"| Zero-Collision Rate | {report.zero_collision_rate * 100:.0f}% |",
+            f"| Survival Rate | {report.survival_rate * 100:.0f}% |",
+            f"| Mean Time-to-Goal | {ttg} |",
+            f"| Path Efficiency (`straight / actual`) | {eff} |",
+            (
+                "| Planner Latency (P50 / P99) | "
+                f"{report.plan_p50_ms:.2f} / {report.plan_p99_ms:.2f} ms |"
+            ),
+        ]
+    )

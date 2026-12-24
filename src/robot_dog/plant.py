@@ -18,14 +18,17 @@ from robot_dog.config import (
     JOINT_NAMES,
     NUM_JOINTS,
     OPERATOR_DT,
+    PERCEPTION_DECIMATION,
     PHYSICS_SUBSTEPS,
     SIM_DT,
     WATCHDOG_TIMEOUT_S,
     ZmqEndpoints,
 )
+from robot_dog.lidar import LidarSensorSuite
 from robot_dog.protocol import (
     DisturbanceCommand,
     MotorCommand,
+    PerceptionFrame,
     SensorState,
     TelemetryFrame,
     ZmqPublisher,
@@ -46,6 +49,8 @@ class PlantConfig:
     terrain: TerrainKind = "flat"
     terrain_seed: int = 0
     terrain_max_height: float = 0.06
+    enable_perception: bool = False
+    goal_xy: tuple[float, float] = (5.0, 0.0)
     noise: NoiseConfig = field(default_factory=NoiseConfig)
     sensor_delay_steps: int = 1
     watchdog_timeout_s: float = WATCHDOG_TIMEOUT_S
@@ -99,6 +104,7 @@ class PlantServer:
             self.config.terrain,
             seed=self.config.terrain_seed,
             max_height=self.config.terrain_max_height,
+            goal_xy=self.config.goal_xy,
             timestep=SIM_DT,
         )
         self.friction = FrictionController(self.model)
@@ -139,6 +145,15 @@ class PlantServer:
 
         self._tick_idx = 0
         self._telemetry_seq = 0
+        self._perception_seq = 0
+        self._perception_enabled = (
+            self.config.enable_perception or self.config.terrain == "obstacles"
+        )
+        self.lidar: LidarSensorSuite | None = (
+            LidarSensorSuite(self.model, seed=self.config.seed)
+            if self._perception_enabled
+            else None
+        )
         self._tick_durations_ms: deque[float] = deque(maxlen=60_000)
         self._dropped_motor_packets = 0
         self._dropped_disturbance_packets = 0
@@ -146,12 +161,17 @@ class PlantServer:
         self._ctx: zmq.Context | None = zmq.Context()
         self._sensor_pub: ZmqPublisher | None = None
         self._telemetry_pub: ZmqPublisher | None = None
+        self._perception_pub: ZmqPublisher | None = None
         self._motor_sub: ZmqSubscriber | None = None
         self._disturbance_sub: ZmqSubscriber | None = None
         try:
             ep = self.config.endpoints
             self._sensor_pub = ZmqPublisher(ep.sensor_addr, bind=True, context=self._ctx)
             self._telemetry_pub = ZmqPublisher(ep.telemetry_addr, bind=True, context=self._ctx)
+            if self._perception_enabled:
+                self._perception_pub = ZmqPublisher(
+                    ep.perception_addr, bind=True, context=self._ctx
+                )
             self._motor_sub = ZmqSubscriber(
                 ep.motor_addr, bind=False, conflate=True, context=self._ctx
             )
@@ -287,6 +307,17 @@ class PlantServer:
             self._telemetry_pub.send(telemetry)
             self._telemetry_seq += 1
 
+        if (
+            self._perception_pub is not None
+            and self.lidar is not None
+            and self._tick_idx % PERCEPTION_DECIMATION == 0
+        ):
+            scan: PerceptionFrame = self.lidar.read(
+                self.data, seq=self._perception_seq, wall_time=pub_time
+            )
+            self._perception_pub.send(scan)
+            self._perception_seq += 1
+
         self._tick_idx += 1
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         self._tick_durations_ms.append(elapsed_ms)
@@ -375,6 +406,7 @@ class PlantServer:
         for sock in (
             self._sensor_pub,
             self._telemetry_pub,
+            self._perception_pub,
             self._motor_sub,
             self._disturbance_sub,
         ):
@@ -382,6 +414,7 @@ class PlantServer:
                 sock.close()
         self._sensor_pub = None
         self._telemetry_pub = None
+        self._perception_pub = None
         self._motor_sub = None
         self._disturbance_sub = None
         if self._ctx is not None:
@@ -397,8 +430,9 @@ class PlantServer:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unitree Go2 MuJoCo Plant Server (500 Hz ZMQ)")
-    parser.add_argument("--terrain", choices=("flat", "rough"), default="flat")
+    parser.add_argument("--terrain", choices=("flat", "rough", "obstacles"), default="flat")
     parser.add_argument("--terrain-seed", type=int, default=0)
+    parser.add_argument("--enable-perception", action="store_true")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--no-noise", action="store_true")
     parser.add_argument("--no-realtime", action="store_true")
@@ -409,6 +443,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--operator-port", type=int, default=5557)
     parser.add_argument("--telemetry-port", type=int, default=5558)
     parser.add_argument("--disturbance-port", type=int, default=5559)
+    parser.add_argument("--perception-port", type=int, default=5560)
+    parser.add_argument("--nav-cmd-port", type=int, default=5561)
     return parser.parse_args()
 
 
@@ -420,11 +456,14 @@ def main() -> None:
         args.operator_port,
         args.telemetry_port,
         args.disturbance_port,
+        perception_port=args.perception_port,
+        nav_cmd_port=args.nav_cmd_port,
     )
     config = PlantConfig(
         endpoints=endpoints,
         terrain=args.terrain,
         terrain_seed=args.terrain_seed,
+        enable_perception=args.enable_perception,
         noise=NoiseConfig(enabled=not args.no_noise),
         sensor_delay_steps=args.delay_steps,
         realtime=not args.no_realtime,

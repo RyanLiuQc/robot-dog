@@ -214,9 +214,14 @@ class OnboardController:
         self._last_out_kd: float = float(config.kd)
 
         self._cmd_vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._op_cmd_vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._nav_cmd_vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._control_source: str = "none"
         self._emergency_stop = False
         self._last_vel_seq: int | None = None
         self._last_vel_time: float | None = None
+        self._last_nav_seq: int | None = None
+        self._last_nav_time: float | None = None
 
         self._last_sensor_seq: int | None = None
         self._last_sensor_time: float | None = None
@@ -236,6 +241,7 @@ class OnboardController:
         self._motor_pub: ZmqPublisher | None = None
         self._sensor_sub: ZmqSubscriber | None = None
         self._vel_sub: ZmqSubscriber | None = None
+        self._nav_sub: ZmqSubscriber | None = None
         try:
             ep = config.endpoints
             self._motor_pub = ZmqPublisher(ep.motor_addr, bind=True, context=self._ctx)
@@ -245,6 +251,9 @@ class OnboardController:
             # conflate=False so a momentary emergency_stop=True cannot be overwritten.
             self._vel_sub = ZmqSubscriber(
                 ep.operator_addr, bind=False, conflate=False, context=self._ctx
+            )
+            self._nav_sub = ZmqSubscriber(
+                ep.nav_cmd_addr, bind=False, conflate=True, context=self._ctx
             )
         except Exception:
             self.close()
@@ -273,6 +282,10 @@ class OnboardController:
     @property
     def emergency_stop_latched(self) -> bool:
         return self._emergency_stop or self.supervisor.estop_latched
+
+    @property
+    def control_source(self) -> str:
+        return self._control_source
 
     @property
     def skill_state(self) -> SkillState:
@@ -324,7 +337,7 @@ class OnboardController:
         return None
 
     def _poll_velocity_command(self, now: float, *, max_drain: int = 64) -> None:
-        if self._vel_sub is None:
+        if self._vel_sub is None or self._nav_sub is None:
             raise RuntimeError("OnboardController is closed")
         for _ in range(max_drain):
             raw = self._vel_sub.recv_bytes(timeout_ms=0)
@@ -348,19 +361,53 @@ class OnboardController:
                 self._dropped_velocity_packets += 1
                 continue
 
-            # Latch emergency_stop: only clear_emergency_stop() may re-arm.
+            # Latch emergency_stop from Operator ONLY: clear_emergency_stop() re-arms.
             if cmd.emergency_stop:
                 self._emergency_stop = True
-            self._cmd_vel = (cmd.vx, cmd.vy, cmd.yaw_rate)
+            self._op_cmd_vel = (cmd.vx, cmd.vy, cmd.yaw_rate)
             self._last_vel_seq = cmd.seq
             self._last_vel_time = now
 
-        if (
+        # Poll autonomous Navigator commands (lower priority than live Operator input).
+        nav_raw = self._nav_sub.recv_bytes(timeout_ms=0)
+        if nav_raw is not None:
+            try:
+                nav_cmd = VelocityCommand.from_bytes(nav_raw)
+                nav_stale = (
+                    self._last_nav_time is None
+                    or (now - self._last_nav_time) > self.config.operator_timeout_s
+                )
+                if (
+                    self._last_nav_seq is None
+                    or nav_stale
+                    or nav_cmd.seq > self._last_nav_seq
+                ):
+                    self._nav_cmd_vel = (nav_cmd.vx, nav_cmd.vy, nav_cmd.yaw_rate)
+                    self._last_nav_seq = nav_cmd.seq
+                    self._last_nav_time = now
+                else:
+                    self._dropped_velocity_packets += 1
+            except ValueError:
+                self._dropped_velocity_packets += 1
+
+        op_active = (
             self._last_vel_time is not None
-            and (now - self._last_vel_time) > self.config.operator_timeout_s
-        ):
+            and (now - self._last_vel_time) <= self.config.operator_timeout_s
+        )
+        nav_active = (
+            self._last_nav_time is not None
+            and (now - self._last_nav_time) <= self.config.operator_timeout_s
+        )
+        if op_active:
+            self._cmd_vel = self._op_cmd_vel
+            self._control_source = "operator"
+        elif nav_active:
+            self._cmd_vel = self._nav_cmd_vel
+            self._control_source = "navigator"
+        else:
             # Decay stale velocity commands to zero; keep emergency_stop latched.
             self._cmd_vel = (0.0, 0.0, 0.0)
+            self._control_source = "none"
 
     def _record_safety_state(self, safe: bool) -> None:
         if self._was_safe and not safe:
@@ -583,7 +630,7 @@ class OnboardController:
 
     def close(self) -> None:
         try:
-            for sock in (self._motor_pub, self._sensor_sub, self._vel_sub):
+            for sock in (self._motor_pub, self._sensor_sub, self._vel_sub, self._nav_sub):
                 if sock is not None:
                     try:
                         sock.close()
@@ -593,6 +640,7 @@ class OnboardController:
             self._motor_pub = None
             self._sensor_sub = None
             self._vel_sub = None
+            self._nav_sub = None
             if self._ctx is not None:
                 self._ctx.term()
                 self._ctx = None
@@ -623,6 +671,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--operator-port", type=int, default=5557)
     parser.add_argument("--telemetry-port", type=int, default=5558)
     parser.add_argument("--disturbance-port", type=int, default=5559)
+    parser.add_argument("--perception-port", type=int, default=5560)
+    parser.add_argument("--nav-cmd-port", type=int, default=5561)
     return parser.parse_args()
 
 
@@ -638,6 +688,8 @@ def main() -> None:
         args.operator_port,
         args.telemetry_port,
         args.disturbance_port,
+        perception_port=args.perception_port,
+        nav_cmd_port=args.nav_cmd_port,
     )
     config = ControllerConfig(
         policy_path=args.policy,

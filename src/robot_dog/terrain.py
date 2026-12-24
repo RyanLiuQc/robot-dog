@@ -9,9 +9,15 @@ import mujoco
 import numpy as np
 
 from robot_dog.assets import load_go2_model
-from robot_dog.config import FOOT_GEOM_NAMES, GO2_ROUGH_SCENE_XML, GO2_SCENE_XML, SIM_DT
+from robot_dog.config import (
+    FOOT_GEOM_NAMES,
+    GO2_OBSTACLES_SCENE_XML,
+    GO2_ROUGH_SCENE_XML,
+    GO2_SCENE_XML,
+    SIM_DT,
+)
 
-TerrainKind = Literal["flat", "rough"]
+TerrainKind = Literal["flat", "rough", "obstacles"]
 
 
 def populate_rough_heightfield(
@@ -100,14 +106,81 @@ def populate_rough_heightfield(
     )
 
 
+def populate_obstacle_course(
+    model: mujoco.MjModel,
+    *,
+    seed: int = 0,
+    goal_xy: tuple[float, float] = (5.0, 0.0),
+    spawn_clearance_m: float = 1.3,
+    goal_clearance_m: float = 0.9,
+    min_spacing_m: float = 1.25,
+) -> tuple[tuple[float, float, float], ...]:
+    """Deterministically place static ``obs_*`` cylinders along the start->goal corridor.
+
+    Guarantees clearance from spawn ``(0, 0)``, ``goal_xy``, and pairwise gap
+    ``>= min_spacing_m`` so a valid Go2 path exists. Returns placed ``(x, y, r)`` tuples.
+    """
+    gx, gy = float(goal_xy[0]), float(goal_xy[1])
+    if not (math.isfinite(gx) and math.isfinite(gy)):
+        raise ValueError(f"goal_xy must be finite, got {goal_xy!r}")
+
+    obs_ids: list[int] = []
+    for gid in range(model.ngeom):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid)
+        if name is not None and name.startswith("obs_"):
+            obs_ids.append(gid)
+    obs_ids.sort()
+
+    goal_marker_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "goal_marker")
+    if goal_marker_id >= 0:
+        model.geom_pos[goal_marker_id, 0] = gx
+        model.geom_pos[goal_marker_id, 1] = gy
+
+    rng = np.random.default_rng(seed)
+    placed: list[tuple[float, float, float]] = []
+    x_lo = 1.1
+    x_hi = max(x_lo + 0.5, gx - 0.7)
+
+    for idx, gid in enumerate(obs_ids):
+        found: tuple[float, float, float] | None = None
+        for _ in range(120):
+            r = float(rng.uniform(0.18, 0.28))
+            x = float(rng.uniform(x_lo, x_hi))
+            y = float(rng.uniform(-2.4, 2.4))
+            if math.hypot(x, y) < spawn_clearance_m + r:
+                continue
+            if math.hypot(x - gx, y - gy) < goal_clearance_m + r:
+                continue
+            if any(
+                math.hypot(x - ox, y - oy) < (r + o_r + min_spacing_m)
+                for ox, oy, o_r in placed
+            ):
+                continue
+            found = (x, y, r)
+            break
+
+        if found is not None:
+            x, y, r = found
+            placed.append(found)
+            half_h = float(model.geom_size[gid, 1])
+            model.geom_size[gid, 0] = r
+            model.geom_pos[gid, :] = (x, y, half_h)
+        else:
+            half_h = float(model.geom_size[gid, 1])
+            model.geom_pos[gid, :] = (20.0 + idx * 1.5, 20.0, half_h)
+
+    return tuple(placed)
+
+
 def load_terrain_scene(
     terrain: TerrainKind = "flat",
     *,
     seed: int = 0,
     max_height: float = 0.06,
+    goal_xy: tuple[float, float] = (5.0, 0.0),
     timestep: float = SIM_DT,
 ) -> tuple[mujoco.MjModel, mujoco.MjData]:
-    """Load the Go2 flat or rough terrain scene and validate the robot contract."""
+    """Load the Go2 flat, rough, or obstacle-course scene and validate the robot contract."""
     if terrain == "flat":
         return load_go2_model(scene=True, xml_path=GO2_SCENE_XML, timestep=timestep)
     if terrain == "rough":
@@ -115,7 +188,14 @@ def load_terrain_scene(
         populate_rough_heightfield(model, seed=seed, max_height=max_height)
         mujoco.mj_forward(model, data)
         return model, data
-    raise ValueError(f"Unsupported terrain {terrain!r} (expected 'flat' or 'rough')")
+    if terrain == "obstacles":
+        model, data = load_go2_model(
+            scene=True, xml_path=GO2_OBSTACLES_SCENE_XML, timestep=timestep
+        )
+        populate_obstacle_course(model, seed=seed, goal_xy=goal_xy)
+        mujoco.mj_forward(model, data)
+        return model, data
+    raise ValueError(f"Unsupported terrain {terrain!r} (expected 'flat', 'rough', or 'obstacles')")
 
 
 class FrictionController:
